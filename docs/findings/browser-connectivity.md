@@ -15,7 +15,7 @@
 | `GET /v1/printers`（带 `Authorization` 头） | 200 |
 | `POST /v1/preview` | 200，`application/pdf`，内容以 `%PDF-` 开头；模板预览 `pages=1 size_mm=100.0x150.0` |
 | `POST /v1/jobs` | 202 |
-| WebSocket `ws://127.0.0.1:17521/v1/ws?token=…` | 连接成功，收到 `printing`、`failed` 两条任务消息（本机无 CUPS，任务按预期失败，错误为中文） |
+| WebSocket `ws://127.0.0.1:17521/v1/ws?token=…` | 连接成功。WebSocket 上收到 `printing`、`failed` 两条任务消息；页面显示的 `rendering` 来自 WebSocket 建立后 SDK 补查的 `GET /v1/jobs/<id>` 响应，不是 WebSocket 消息。本机无 CUPS，任务按预期失败，错误为中文 |
 | 控制台警告 | 没有任何关于私有网络访问或本地网络访问的警告或错误 |
 
 说明与局限：
@@ -38,13 +38,13 @@
 
 ### 测试步骤
 
-准备：在目标机器上启动 Agent（见根目录 README“本地开发”）。需要一个能从浏览器访问的 HTTPS 公网页面来承载示例页：把 `examples/basic/` 和 `packages/sdk/dist/index.global.js` 部署到任意 HTTPS 静态托管（例如 GitHub Pages），保持相对路径 `../../packages/sdk/dist/index.global.js` 不变，或把脚本路径改成实际位置。同时在 Agent 设置里不要预置该来源，以便看到授权弹窗。
+准备：在目标机器上启动 Agent（见根目录 README“本地开发”）。需要一个能从浏览器访问的 HTTPS 公网页面来承载示例页：把 `examples/basic/` 和 `packages/sdk/dist/index.global.js` 部署到任意 HTTPS 静态托管（例如 GitHub Pages），保持相对路径 `../../packages/sdk/dist/index.global.js` 不变，或把脚本路径改成实际位置。同时确认 Agent 的允许列表（`allowed-origins.json`）里没有被测试的 HTTPS 来源，否则不会出现授权弹窗。
 
 每个浏览器依次做：
 
 1. 打开 HTTPS 页面，打开开发者工具的“控制台”和“网络”面板。
 2. 观察是否出现浏览器自身的权限提示（例如 Chrome 的“访问本地网络上的其他应用和设备”、Safari / Firefox 的混合内容拦截提示）；记录文字，必要时点允许。
-3. 页面应显示“已连接 Agent”并出现 Agent 的授权弹窗；点“允许”。记录从打开页面到连接成功是否需要额外操作。
+3. 页面会先请求授权，Agent 弹出授权窗口；点“允许”。随后页面应显示“已连接 Agent”。记录从打开页面到连接成功是否需要额外操作。
 4. **HTTP fetch**：确认网络面板里 `GET http://127.0.0.1:17521/v1/ping`、`POST /v1/auth/request`、`GET /v1/printers` 成功（状态 200），且控制台没有混合内容或 CORS 错误。点两个“预览”，确认返回 200 的 PDF。
 5. **WebSocket**：点“打印”，在网络面板的 WS 标签页里确认 `ws://127.0.0.1:17521/v1/ws` 连接成功并收到任务消息。若 WebSocket 被拦截，页面应退化为轮询（`GET /v1/jobs/<id>`），状态文字仍应更新；记录是哪种方式。
 6. 记录失败时控制台的完整报错，以及浏览器版本、操作系统。

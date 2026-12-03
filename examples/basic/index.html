@@ -42,6 +42,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var client = null;
   var frameUrls = {};
+  var seenIds = {};
 
   var template = {
     version: 1,
@@ -70,7 +71,19 @@
     html: function () { return { kind: "html", html: html, page: { width: 210, height: 297, marginMm: 10 } }; }
   };
 
-  function setBar(cls, text) { $("conn").className = "bar " + cls; $("conn").innerHTML = text; }
+  function setBar(cls, text, linkUrl, linkText) {
+    var bar = $("conn");
+    bar.className = "bar " + cls;
+    bar.textContent = text; // 一律用 textContent，Agent 返回的文字不会被当成 HTML
+    if (linkUrl) {
+      var a = document.createElement("a");
+      a.href = linkUrl;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = linkText;
+      bar.appendChild(a);
+    }
+  }
   function msg(e) { return e && e.message ? e.message : String(e); }
   function setBusy(busy) {
     ["prev-tpl", "print-tpl", "prev-html", "print-html"].forEach(function (id) { $(id).disabled = busy || !client; });
@@ -93,19 +106,26 @@
 
   async function print(key) {
     var st = $("st-" + key);
-    var lines = [];
+    var byJob = {}, mine = null;
+    // print() 返回前还不知道任务 id：先按 id 分别记录，把本页之前没见过的第一个 id 当作本次任务，返回后改用确切 id。
+    function show() {
+      st.textContent = "任务状态：" + (byJob[mine] || []).join(" → ");
+    }
     var off = client.on("job", function (job) {
-      lines.push(job.status + (job.error ? "（" + job.error + "）" : ""));
-      st.textContent = "任务状态：" + lines.join(" → ");
+      if (mine === null && !seenIds[job.id]) mine = job.id;
+      (byJob[job.id] = byJob[job.id] || []).push(job.status + (job.error ? "（" + job.error + "）" : ""));
+      if (job.id === mine) show();
     });
     st.textContent = "正在提交……";
     setBusy(true);
     try {
       var opts = $("printer").value ? { printer: $("printer").value } : {};
       var job = await client.print(tasks[key](), opts);
+      seenIds[job.id] = true; mine = job.id; show();
       st.textContent += "\n打印完成（任务 " + job.id + "）";
     } catch (e) {
-      if (!(e instanceof prt4web.PrintFailedError)) st.textContent += "\n打印失败：" + msg(e);
+      if (e instanceof prt4web.PrintFailedError) { seenIds[e.job.id] = true; mine = e.job.id; show(); }
+      else st.textContent += "\n打印失败：" + msg(e);
     } finally { off(); setBusy(false); }
   }
 
@@ -114,7 +134,8 @@
       client = await prt4web.connect();
     } catch (e) {
       if (e instanceof prt4web.AgentNotFoundError) {
-        setBar("err", "没有检测到本机打印 Agent。请先<a href=\"https://github.com/if0rget/prt4web/releases\" target=\"_blank\" rel=\"noopener\">下载并启动 prt4web Agent</a>，然后刷新本页。");
+        setBar("err", "没有检测到本机打印 Agent。请先", e.downloadUrl, "下载并启动 prt4web Agent");
+        $("conn").appendChild(document.createTextNode("，然后刷新本页。"));
       } else if (e instanceof prt4web.AuthorizationDeniedError) {
         setBar("err", "授权被拒绝或超时。请刷新本页并在 Agent 弹出的窗口中点击“允许”。");
       } else {
@@ -126,9 +147,12 @@
     try {
       var printers = await client.getPrinters();
       var sel = $("printer");
-      sel.innerHTML = "";
+      sel.textContent = "";
       if (printers.length === 0) {
-        sel.innerHTML = "<option value=\"\">（没有可用的打印机）</option>";
+        var empty = document.createElement("option");
+        empty.value = "";
+        empty.textContent = "（没有可用的打印机）";
+        sel.appendChild(empty);
       }
       printers.forEach(function (p) {
         var o = document.createElement("option");

@@ -24,6 +24,7 @@ createServer(async (req, res) => {
   }
   try {
     let path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
+    if (path.split(sep).some((seg) => seg.startsWith("."))) throw new Error("hidden"); // .git、.env 等
     let file = join(root, path);
     if (file !== root && !file.startsWith(root + sep)) throw new Error("outside");
     if ((await stat(file)).isDirectory()) file = join(file, "index.html");
