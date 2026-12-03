@@ -157,13 +157,15 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 文档响应的内容安全策略：允许脚本和通过 http/https 加载图片、字体、样式；
 /// 不允许 `file:` 等本地资源（CSP 的 `http:`/`https:` 不匹配它们）、子框架和插件。
+/// 脚本不能自己发请求（`connect-src 'none'` 挡住 fetch、XHR、WebSocket、EventSource、
+/// sendBeacon 和 `<a ping>`），也不能提交表单；页面跳转由渲染窗口的导航拦截固定在文档本身。
 const DOCUMENT_CSP: &str = "default-src 'none'; \
 script-src http: https: data: blob: 'unsafe-inline' 'unsafe-eval'; \
 style-src http: https: data: blob: 'unsafe-inline'; \
 img-src http: https: data: blob:; \
 font-src http: https: data: blob:; \
 media-src http: https: data: blob:; \
-connect-src http: https:; \
+connect-src 'none'; \
 worker-src blob:; \
 frame-src 'none'; object-src 'none'; form-action 'none'; base-uri http: https:";
 
@@ -302,7 +304,11 @@ async fn render(
     window
         .with_webview(move |webview| {
             let view = webview.inner();
-            harden(&view);
+            // 加固不完整就不加载文档，直接让这次渲染失败。
+            if let Err(e) = harden(&view) {
+                send_once(&failed_tx, Err(e));
+                return;
+            }
             let failed_url = doc_url.clone();
             view.connect_load_failed(move |_, _, uri, error| {
                 // 只关心文档本身；调用 load_uri 时被取消的 about:blank 不算。
@@ -352,14 +358,16 @@ fn close_render_window(app: &AppHandle, label: &str) {
 }
 
 /// 不让文档接触 Tauri 接口，不让它弹出任何界面、申请任何权限或带上 Cookie、凭据。
-fn harden(view: &webkit2gtk::WebView) {
+/// 拿不到需要设置的对象时返回错误，调用方不应继续加载文档。
+fn harden(view: &webkit2gtk::WebView) -> Result<(), String> {
     // Tauri 给每个网页注入 `__TAURI_INTERNALS__`（含调用密钥）并登记 `ipc` 消息通道。
     // 渲染窗口不在任何 capability 里，调用本来就会被拒绝；这里把注入脚本和通道都撤掉，
     // 文档里的脚本既看不到接口也拿不到调用密钥。必须在加载文档之前执行。
-    if let Some(manager) = view.user_content_manager() {
-        manager.remove_all_scripts();
-        manager.unregister_script_message_handler("ipc");
-    }
+    let manager = view
+        .user_content_manager()
+        .ok_or("渲染窗口加固失败：拿不到 UserContentManager")?;
+    manager.remove_all_scripts();
+    manager.unregister_script_message_handler("ipc");
     // window.print()：吞掉，不弹打印对话框（PDF 由我们自己打印）。
     view.connect_print(|_, _| true);
     // alert / confirm / prompt / beforeunload：不显示，按默认答复（取消）处理。
@@ -378,17 +386,27 @@ fn harden(view: &webkit2gtk::WebView) {
         true
     });
     // 渲染之间不共享 Cookie 和凭据：不接受 Cookie，不读写系统里保存的密码。
-    if let Some(data) = view.website_data_manager() {
-        data.set_persistent_credential_storage_enabled(false);
-        if let Some(cookies) = data.cookie_manager() {
-            cookies.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Never);
-        }
-    }
-    if let Some(settings) = WebViewExt::settings(view) {
-        settings.set_javascript_can_open_windows_automatically(false);
-        settings.set_allow_file_access_from_file_urls(false);
-        settings.set_allow_universal_access_from_file_urls(false);
-    }
+    let data = view
+        .website_data_manager()
+        .ok_or("渲染窗口加固失败：拿不到 WebsiteDataManager")?;
+    data.set_persistent_credential_storage_enabled(false);
+    let cookies = data
+        .cookie_manager()
+        .ok_or("渲染窗口加固失败：拿不到 CookieManager")?;
+    cookies.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Never);
+    let settings =
+        WebViewExt::settings(view).ok_or("渲染窗口加固失败：拿不到 WebView 设置")?;
+    settings.set_javascript_can_open_windows_automatically(false);
+    settings.set_allow_file_access_from_file_urls(false);
+    settings.set_allow_universal_access_from_file_urls(false);
+    Ok(())
+}
+
+/// GTK 文件打印机（“打印到文件”）的名字。GTK 创建它时用 `gtk30` 翻译域翻译这个名字，
+/// 中文桌面上它叫“打印到文件”，按英文名找会报 “Printer not found”。
+/// 这里做同样的查找；没有译文时得到的就是英文原名。
+fn file_printer_name() -> String {
+    gtk::glib::dgettext(Some("gtk30"), "Print to File").to_string()
 }
 
 /// 不弹对话框地把当前页面打印到 `output_uri`（`file://` 地址），结果通过 `done` 送回。
@@ -414,7 +432,7 @@ fn print_to_file(
     setup.set_right_margin(paper.margin, gtk::Unit::Mm);
 
     let settings = gtk::PrintSettings::new();
-    settings.set_printer("Print to File");
+    settings.set_printer(&file_printer_name());
     settings.set(gtk::PRINT_SETTINGS_OUTPUT_FILE_FORMAT, Some("pdf"));
     settings.set(gtk::PRINT_SETTINGS_OUTPUT_URI, Some(output_uri));
     settings.set_orientation(gtk::PageOrientation::Portrait);
