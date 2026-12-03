@@ -1,6 +1,7 @@
 {
   "name": "prt4web",
   "private": true,
+  "packageManager": "pnpm@12.21.0",
   "scripts": {
     "example": "pnpm --filter @prt4web/sdk build && node scripts/serve-static.mjs"
   }

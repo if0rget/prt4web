@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-latest
+            bundles: deb,rpm
+            artifacts: |
+              target/release/bundle/deb/*.deb
+              target/release/bundle/rpm/*.rpm
+          - name: windows
+            os: windows-latest
+            bundles: nsis
+            artifacts: target/release/bundle/nsis/*.exe
+          - name: macos
+            os: macos-latest
+            bundles: dmg
+            artifacts: target/release/bundle/dmg/*.dmg
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Linux system packages
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev fonts-noto-cjk
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: SDK test
+        run: pnpm --filter @prt4web/sdk test
+
+      - name: SDK build
+        run: pnpm --filter @prt4web/sdk build
+
+      - name: Cargo test
+        run: cargo test --workspace
+
+      - name: Tauri build
+        run: pnpm --filter agent tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-${{ matrix.name }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
