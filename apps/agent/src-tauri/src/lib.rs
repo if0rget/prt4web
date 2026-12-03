@@ -3,11 +3,12 @@
 pub mod authorizer;
 pub mod commands;
 pub mod html2pdf;
+pub mod tls_store;
 
 use authorizer::{DialogAuthorizer, PendingAuthorizations};
-use commands::ServerPort;
+use commands::{HttpsService, ServerPort};
 use html2pdf::WebviewHtmlRenderer;
-use prt_server::{serve, Allowlist, ServerDeps, PORTS};
+use prt_server::{serve_with_state, Allowlist, AppState, ServerDeps, PORTS};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -40,6 +41,10 @@ pub fn run() {
             commands::server_port,
             commands::autostart_enabled,
             commands::set_autostart,
+            commands::import_certificate,
+            commands::certificate_info,
+            commands::remove_certificate,
+            commands::tls_port,
         ])
         .setup(|app| setup(app.handle()))
         .build(tauri::generate_context!())
@@ -68,7 +73,9 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(pending);
     app.manage(allowlist);
 
-    match tauri::async_runtime::block_on(serve(deps, &PORTS)) {
+    // HTTP 和 HTTPS 共用一份状态：令牌、授权询问、任务和状态推送互通。
+    let state = AppState::new(deps);
+    match tauri::async_runtime::block_on(serve_with_state(state.clone(), &PORTS)) {
         Ok((port, _task)) => {
             eprintln!("本地服务已启动：http://127.0.0.1:{port}");
             app.manage(ServerPort(port));
@@ -87,6 +94,10 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+
+    let https = Arc::new(HttpsService::new(config_dir.join("tls"), state));
+    tauri::async_runtime::block_on(https.start_saved());
+    app.manage(https);
 
     enable_autostart_on_first_run(app, &config_dir);
 
@@ -164,7 +175,7 @@ pub fn open_settings(app: &AppHandle) {
         WebviewUrl::App("index.html#/settings".into()),
     )
     .title("prt4web 设置")
-    .inner_size(520.0, 480.0)
+    .inner_size(520.0, 620.0)
     .center()
     .build();
     if let Err(e) = built {

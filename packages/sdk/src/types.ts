@@ -120,4 +120,11 @@ export interface ConnectOptions {
   ports?: number[];
   /** 每个端口的探测超时（毫秒），默认 800 */
   timeoutMs?: number;
+  /**
+   * Agent 导入的 HTTPS 证书上的域名（该域名解析到 127.0.0.1），例如 "print.example.com"。
+   * 只能是主机名，不带协议、端口和路径。设置后先按 securePorts 探测 HTTPS，都不通再退回 HTTP。
+   */
+  secureHost?: string;
+  /** 默认 [17531, 17532, 17533] */
+  securePorts?: number[];
 }

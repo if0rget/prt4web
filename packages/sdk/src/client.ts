@@ -62,24 +62,40 @@ async function probe(base: string, timeoutMs: number): Promise<string | undefine
   }
 }
 
-/** 探测本机 Agent 并取得授权令牌。 */
+/** 主机名：以点分隔的若干标签，每个标签由字母、数字和连字符组成。 */
+const HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
+/** 探测本机 Agent 并取得授权令牌。设置了 secureHost 时先尝试 HTTPS。 */
 export async function connect(options: ConnectOptions = {}): Promise<Client> {
+  const { secureHost } = options;
+  if (secureHost !== undefined && (typeof secureHost !== "string" || !HOSTNAME.test(secureHost))) {
+    throw new TypeError(
+      `secureHost 必须是证书上的域名（例如 "print.example.com"），不能带协议、端口或路径：${JSON.stringify(secureHost)}`,
+    );
+  }
   const host = options.host ?? "127.0.0.1";
   const ports = options.ports ?? [17521, 17522, 17523];
   const timeoutMs = options.timeoutMs ?? 800;
-  for (const port of ports) {
-    const hostPort = `${host}:${port}`;
-    const version = await probe(`http://${hostPort}`, timeoutMs);
+  const bases: string[] = [];
+  if (secureHost !== undefined) {
+    for (const port of options.securePorts ?? [17531, 17532, 17533]) {
+      bases.push(`https://${secureHost}:${port}`);
+    }
+  }
+  for (const port of ports) bases.push(`http://${host}:${port}`);
+  for (const base of bases) {
+    const version = await probe(base, timeoutMs);
     if (version === undefined) continue;
-    const token = await requestToken(`http://${hostPort}`);
-    return new Client(hostPort, version, token);
+    const token = await requestToken(base);
+    return new Client(base, version, token);
   }
   throw new AgentNotFoundError();
 }
 
 export class Client {
   readonly version: string;
-  private readonly hostPort: string;
+  /** 例如 "http://127.0.0.1:17521" 或 "https://print.example.com:17531"。 */
+  private readonly base: string;
   private token: string;
   private readonly listeners = new Set<(job: Job) => void>();
   private readonly pending = new Map<string, Pending>();
@@ -91,8 +107,8 @@ export class Client {
   private closed = false;
 
   /** @internal 请使用 connect()。 */
-  constructor(hostPort: string, version: string, token: string) {
-    this.hostPort = hostPort;
+  constructor(base: string, version: string, token: string) {
+    this.base = base;
     this.version = version;
     this.token = token;
   }
@@ -153,7 +169,7 @@ export class Client {
   private async request(method: string, path: string, body?: unknown): Promise<Response> {
     let res = await this.send(method, path, body);
     if (res.status === 401) {
-      this.token = await requestToken(`http://${this.hostPort}`);
+      this.token = await requestToken(this.base);
       res = await this.send(method, path, body);
     }
     if (!res.ok) throw await errorFrom(res);
@@ -168,7 +184,7 @@ export class Client {
       init.body = JSON.stringify(body);
     }
     try {
-      return await fetch(`http://${this.hostPort}${path}`, init);
+      return await fetch(`${this.base}${path}`, init);
     } catch (e) {
       throw new AgentError(0, "network", `无法连接 Agent：${String(e)}`);
     }
@@ -227,7 +243,7 @@ export class Client {
     if (this.socketReady) return this.socketReady;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(`ws://${this.hostPort}/v1/ws?token=${this.token}`);
+      ws = new WebSocket(`${this.base.replace(/^http/, "ws")}/v1/ws?token=${this.token}`);
     } catch {
       this.fallBackToPolling();
       return Promise.resolve();

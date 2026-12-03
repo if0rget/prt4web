@@ -9,6 +9,10 @@ fn main() {
             "revoke_origin",
             "autostart_enabled",
             "set_autostart",
+            "import_certificate",
+            "certificate_info",
+            "remove_certificate",
+            "tls_port",
         ]),
     ))
     .expect("tauri 构建配置有误");
