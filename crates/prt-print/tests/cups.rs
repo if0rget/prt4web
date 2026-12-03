@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 type Call = (String, Vec<String>);
+type Seen = Option<(bool, Vec<u8>)>;
 type Hook = Box<dyn Fn(&[String]) + Send + Sync>;
 
 /// 记录调用，并按程序名返回预设输出。
@@ -116,7 +117,7 @@ fn missing_lpstat_gives_empty_list() {
 #[test]
 fn print_invokes_lp_with_expected_args() {
     let r = FakeRunner::default().lpstat("HP_LaserJet\nPDF\n", DEFAULT_PDF).reply("lp", ok(LP_OK));
-    let seen: Arc<Mutex<Option<(bool, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(None));
     let seen2 = seen.clone();
     *r.on_lp.lock().unwrap() = Some(Box::new(move |args| {
         let p = Path::new(args.last().unwrap());
