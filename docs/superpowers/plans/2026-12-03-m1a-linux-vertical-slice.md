@@ -32,6 +32,7 @@ M1 拆成三份计划，每份都能独立产出可运行的软件：
 - 协议 Apache-2.0；新增依赖的协议必须与之兼容（MIT、BSD、Apache 可以；GPL、LGPL 静态链接不可以）。
 - 长度单位一律是毫米（mm），字号是磅（pt）。换算：1mm = 72/25.4 pt。
 - 本地服务只绑定 `127.0.0.1`，端口依次尝试 `17521`、`17522`、`17523`。
+- 导入了证书时，另外在 `17531`、`17532`、`17533` 上提供 HTTPS 和 WSS，同样只绑定 `127.0.0.1`；HTTP 端口照常保留。
 - JSON 字段名用 camelCase。
 - 用户可见的文字用中文；代码标识符和提交信息前缀用英文（`feat:`、`test:`、`docs:`、`chore:`）。
 - 直接在 `main` 上提交，不开功能分支。
@@ -78,6 +79,7 @@ crates/
     jobs.rs                   任务存储、执行管线、状态广播
     routes.rs                 各接口处理函数
     ws.rs                     WebSocket 推送
+    tls.rs                    证书检查与 HTTPS 监听
 tools/pdfinfo/src/main.rs     打印 PDF 页数和页面尺寸（mm），验证用
 apps/agent/
   src-tauri/src/
@@ -817,6 +819,104 @@ cargo run -q -p pdfinfo -- /tmp/out.pdf
 - [ ] **Step 1：写工作流并推送。**
 - [ ] **Step 2：确认结果。** 三个平台的任务都通过。Windows、macOS 上 `prt-print` 的 CUPS 测试按 `#[cfg(unix)]` 处理（macOS 运行，Windows 跳过）。如果某个平台因为平台相关代码编译失败，修到通过为止；如果是 Skia 预编译包在该平台缺失，停下来报告。
 - [ ] **Step 3：提交。** `git commit -m "chore: 三平台 CI"`
+
+---
+
+### Task 12：导入证书，提供 HTTPS 和 WSS
+
+用途：HTTPS 页面访问 `http://127.0.0.1` 在部分浏览器上会被当作混合内容拦截。用户导入一张自己域名的证书（该域名解析到 `127.0.0.1`），页面就能通过 `https://<域名>:<端口>` 访问 Agent。
+
+**Files:**
+- Create: `crates/prt-server/src/tls.rs`
+- Modify: `crates/prt-server/src/{lib,security}.rs`
+- Modify: `apps/agent/src-tauri/src/{lib,commands}.rs`、`apps/agent/src/SettingsView.vue`
+- Modify: `packages/sdk/src/{index,client,types}.ts`
+- Create: `docs/https.md`
+- Test: `crates/prt-server/tests/tls.rs`、`packages/sdk/test/secure.test.ts`
+
+**Interfaces:**
+- Consumes: Task 5 的 `ServerDeps`、`router`、Host 校验；Task 7 的 `connect`、`Client`；Task 8 的设置页和命令
+- Produces:
+
+```rust
+// prt-server
+pub const TLS_PORTS: [u16; 3] = [17531, 17532, 17533];
+pub struct TlsIdentity { pub cert_pem: Vec<u8>, pub key_pem: Vec<u8> }
+pub struct CertInfo { pub dns_names: Vec<String>, pub not_after: String /*RFC 3339*/, pub expired: bool }   // Serialize，camelCase
+pub enum TlsError { InvalidCertificate(String), InvalidKey(String), KeyMismatch, Expired, NoDnsName }
+/// 解析并检查：证书链能解析、私钥能解析、私钥与证书匹配、证书里至少有一个 DNS 名称。过期不算错误，只在 CertInfo 里标出。
+pub fn inspect_identity(id: &TlsIdentity) -> Result<CertInfo, TlsError>;
+pub struct TlsHandle { /* 端口 + 关闭信号 */ }
+impl TlsHandle { pub fn port(&self) -> u16; pub async fn shutdown(self); }
+/// 在 127.0.0.1 上依次尝试 ports，提供与 HTTP 相同的全部接口（含 WebSocket）。
+pub async fn serve_tls(deps: ServerDeps, id: TlsIdentity, ports: &[u16]) -> Result<TlsHandle, TlsError 或 io::Error 的合并类型>;
+
+// agent 命令
+fn import_certificate(cert_path: String, key_path: String) -> Result<CertInfo, String>;
+fn certificate_info() -> Option<CertInfo>;
+fn remove_certificate();
+fn tls_port() -> Option<u16>;
+```
+
+```ts
+// SDK：ConnectOptions 增加
+secureHost?: string;      // 证书上的域名，例如 "print.example.com"
+securePorts?: number[];   // 默认 [17531, 17532, 17533]
+```
+
+规则：
+- 只支持 PEM：一个证书文件（可含证书链）加一个私钥文件。
+- `ServerDeps` 需要能 `Clone`（成员都是 `Arc`），HTTP 和 HTTPS 两个监听共用同一份状态，令牌和任务互通。
+- **Host 校验**：HTTPS 监听接受回环地址，以及证书 DNS 名称里的主机名（支持 `*.example.com` 通配一级）；HTTP 监听的规则不变，仍然只接受回环地址。
+- 导入时：`inspect_identity` 失败则拒绝并给出中文原因；证书已过期也拒绝。通过后把两个文件复制到 `app_config_dir()/tls/cert.pem` 和 `key.pem`，unix 上权限设为 `0600`，然后启动（或重启）HTTPS 监听，不需要重启程序。
+- 启动时：`tls/` 下有证书就启动 HTTPS 监听；证书损坏或三个端口都被占用时只记录日志，HTTP 照常工作。证书在运行期间过期不停止监听，只在设置页提示。
+- 移除证书：停止 HTTPS 监听并删除两个文件。
+- 私钥不通过任何接口或命令返回，不写进日志。
+- 设置页增加"HTTPS 证书"一节：未导入时显示说明和 `导入证书` 按钮（用 `tauri-plugin-dialog` 依次选证书文件和私钥文件）；已导入时显示域名、到期时间、HTTPS 端口和 `移除` 按钮；已过期时用红字标出 `证书已过期`。
+- SDK：设置了 `secureHost` 时，先按 `securePorts` 探测 `https://<secureHost>:<端口>/v1/ping`，都不通再退回 HTTP；连上 HTTPS 后 WebSocket 用 `wss://`。没设置 `secureHost` 时行为与之前完全一样。
+- `docs/https.md`：说明什么时候需要证书、怎么准备（自己的域名加一条指向 `127.0.0.1` 的 A 记录，用 DNS 验证方式签发证书）、怎么导入、SDK 怎么配置。
+
+- [ ] **Step 1：写失败的测试** `crates/prt-server/tests/tls.rs`，用 `rcgen`（dev 依赖）现场生成证书；客户端用 `reqwest`，把生成的证书加为信任根，并把 `print.test` 解析到 `127.0.0.1`。
+
+```rust
+#[test] fn inspect_reports_names_and_expiry()        { /* 证书 SAN = print.test → dns_names == ["print.test"]，expired == false */ }
+#[test] fn inspect_flags_expired_certificate()       { /* not_after 在过去 → Ok，expired == true */ }
+#[test] fn inspect_rejects_garbage()                 { /* cert_pem = b"hello" → Err(InvalidCertificate)；key 同理 → Err(InvalidKey) */ }
+#[test] fn inspect_rejects_mismatched_key()          { /* A 的证书配 B 的私钥 → Err(KeyMismatch) */ }
+#[test] fn inspect_rejects_certificate_without_dns_name() { /* 只有 IP SAN → Err(NoDnsName) */ }
+#[tokio::test] async fn https_ping_works_with_cert_hostname() { /* GET https://print.test:<端口>/v1/ping → 200 */ }
+#[tokio::test] async fn https_accepts_loopback_host_too()     { /* Host: 127.0.0.1:<端口> → 不是 403（客户端跳过证书名校验） */ }
+#[tokio::test] async fn https_rejects_other_hostnames()       { /* Host: evil.example → 403 */ }
+#[tokio::test] async fn wildcard_certificate_matches_one_level() { /* SAN *.print.test：a.print.test 通过；a.b.print.test 和 print.test → 403 */ }
+#[tokio::test] async fn http_listener_still_rejects_cert_hostname() { /* 普通 HTTP 端口上 Host: print.test → 403 */ }
+#[tokio::test] async fn token_from_http_works_on_https()      { /* 两个监听共用状态 */ }
+#[tokio::test] async fn shutdown_frees_the_port()             { /* shutdown 之后同一端口可以再次绑定 */ }
+```
+
+`packages/sdk/test/secure.test.ts`：
+
+```ts
+it("设置 secureHost 时优先连 HTTPS")            // 第一个请求是 https://print.example.com:17531/v1/ping
+it("HTTPS 都不通时退回 HTTP")
+it("连上 HTTPS 后 WebSocket 用 wss")           // 构造参数以 wss://print.example.com:17531/v1/ws 开头
+it("没设置 secureHost 时不发任何 https 请求")
+```
+
+- [ ] **Step 2：运行，确认失败。** `cargo test -p prt-server --test tls`、`pnpm --filter @prt4web/sdk test`
+- [ ] **Step 3：实现** 服务端、Agent 命令与设置页、SDK、文档。
+- [ ] **Step 4：运行，确认通过。** `cargo test --workspace && pnpm --filter @prt4web/sdk test`
+- [ ] **Step 5：手动验证。** 用 `openssl` 生成一张 SAN 为 `print.test` 的自签证书，在设置页导入。预期设置页显示域名 `print.test` 和到期时间；然后：
+
+```bash
+curl -s --cacert cert.pem --resolve print.test:17531:127.0.0.1 https://print.test:17531/v1/ping
+# 预期：{"name":"prt4web","version":"0.1.0"}
+ls -l ~/.config/io.github.if0rget.prt4web/tls/
+# 预期：cert.pem 和 key.pem 的权限都是 -rw-------
+```
+
+点 `移除` 后同一条 curl 连接失败，`tls/` 目录下两个文件已删除。再导入一张证书和不匹配的私钥，预期被拒绝并提示原因。
+
+- [ ] **Step 6：提交。** `git commit -m "feat: 导入证书，提供 HTTPS 和 WSS"`
 
 ---
 
