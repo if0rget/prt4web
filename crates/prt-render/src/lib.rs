@@ -1,5 +1,6 @@
 //! 模板渲染：同一份绘制代码既出 PDF（打印）也出 PNG（预览/测试），保证所见即所得。
 
+mod barcode;
 mod draw;
 mod image;
 mod text;
@@ -7,6 +8,7 @@ mod text;
 use prt_core::{Template, PT_PER_MM};
 use skia_safe::{pdf, surfaces, Color, EncodedImageFormat};
 
+pub use barcode::{encode, Modules};
 pub use text::resolve_typeface;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

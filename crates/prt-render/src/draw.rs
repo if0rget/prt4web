@@ -61,7 +61,9 @@ fn draw_item(canvas: &Canvas, item: &Item) -> Result<(), RenderError> {
                 &Paint::default(),
             );
         }
-        Item::Barcode { .. } => return Err(RenderError::Barcode("未实现".into())),
+        Item::Barcode { x, y, width, height, format, value } => {
+            crate::barcode::draw(canvas, *format, value, (*x, *y, *width, *height))?;
+        }
         Item::Line { x1, y1, x2, y2, stroke_width, color: c } => {
             canvas.draw_line(
                 (*x1, *y1),
