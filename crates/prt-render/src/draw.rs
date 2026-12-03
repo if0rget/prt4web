@@ -3,6 +3,7 @@
 use crate::{image, text, RenderError};
 use prt_core::{parse_color, Item, Template};
 use skia_safe::{
+    textlayout::FontCollection,
     Canvas, Color, FilterMode, MipmapMode, Paint, PaintStyle, Rect, SamplingOptions,
 };
 
@@ -21,17 +22,19 @@ fn paint(c: Color, style: PaintStyle, stroke_width: f32) -> Paint {
 }
 
 pub fn draw_template(canvas: &Canvas, t: &Template) -> Result<(), RenderError> {
+    let fonts = text::font_collection();
     for item in &t.items {
-        draw_item(canvas, item)?;
+        draw_item(canvas, &fonts, item)?;
     }
     Ok(())
 }
 
-fn draw_item(canvas: &Canvas, item: &Item) -> Result<(), RenderError> {
+fn draw_item(canvas: &Canvas, fonts: &FontCollection, item: &Item) -> Result<(), RenderError> {
     match item {
         Item::Text { x, y, width, height, text, font_family, font_size, bold, align, color: c } => {
             text::draw_text(
                 canvas,
+                fonts,
                 &text::TextBox {
                     x: *x,
                     y: *y,
@@ -76,7 +79,10 @@ fn draw_item(canvas: &Canvas, item: &Item) -> Result<(), RenderError> {
             if let Some(f) = fill {
                 canvas.draw_rect(r, &paint(color(f), PaintStyle::Fill, 0.0));
             }
-            canvas.draw_rect(r, &paint(color(c), PaintStyle::Stroke, *stroke_width));
+            // 线宽 0 在 Skia 里是一像素的细线，这里表示不描边。
+            if *stroke_width > 0.0 {
+                canvas.draw_rect(r, &paint(color(c), PaintStyle::Stroke, *stroke_width));
+            }
         }
     }
     Ok(())

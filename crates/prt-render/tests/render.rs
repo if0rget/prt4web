@@ -105,10 +105,41 @@ fn long_text_wraps_and_is_clipped_to_box() {
     assert!(!any_dark(&png, 31.0, 150.0), "超出框的部分应被裁掉");
 }
 
+fn text_png(text: &str, family: &str) -> Vec<u8> {
+    let item = serde_json::json!({
+        "type": "text", "x": 10, "y": 10, "width": 80, "height": 20,
+        "text": text, "fontFamily": family, "fontSize": 24
+    });
+    render_png(&tpl(&item.to_string()), 8.0).unwrap()
+}
+
+fn pixels(png: &[u8]) -> Vec<u8> {
+    image::load_from_memory(png).unwrap().to_rgba8().into_raw()
+}
+
 #[test]
-fn unknown_font_falls_back_and_has_cjk_glyph() {
-    let tf = resolve_typeface("NoSuchFont-xyz", false, '中').expect("应回退到系统字体");
-    assert_ne!(tf.unichar_to_glyph('中' as i32), 0);
+fn unknown_font_falls_back_to_real_cjk_glyphs() {
+    // 字体名不存在：渲染路径必须按字符回退到含中文字形的系统字体，画出真实字形。
+    let cjk = text_png("中文", "NoSuchFont-xyz");
+    assert!(any_dark(&cjk, 10.0, 30.0), "应画出文字");
+    // 没有字形时画出的是缺字符号（.notdef）：两个不同汉字会画成一样的图形。
+    let notdef = text_png("\u{FFFF}\u{FFFF}", "NoSuchFont-xyz");
+    assert_ne!(pixels(&cjk), pixels(&notdef), "画出的是缺字符号而不是汉字");
+    let swapped = text_png("文中", "NoSuchFont-xyz");
+    assert_ne!(pixels(&cjk), pixels(&swapped), "两个汉字的字形相同，说明没有真实字形");
+}
+
+fn cjk_items(n: usize) -> Template {
+    let item = r#"{"type":"text","x":5,"y":5,"width":60,"height":8,"text":"收货人张三"}"#;
+    tpl(&vec![item; n].join(","))
+}
+
+#[test]
+fn many_text_items_share_one_embedded_font() {
+    // 每个文字项各自创建字体管理器时，PDF 会为每一项嵌入一份字体子集，体积随项数线性增长。
+    let one = render_pdf(&cjk_items(1)).unwrap().len();
+    let many = render_pdf(&cjk_items(200)).unwrap().len();
+    assert!(many < one * 3, "1 项 {one} 字节，200 项 {many} 字节");
 }
 
 fn black_png_2x1_data_url() -> String {
@@ -142,6 +173,97 @@ fn image_is_centered_and_keeps_aspect() {
 fn broken_image_is_an_error_not_a_panic() {
     let t = tpl(r#"{"type":"image","x":0,"y":0,"width":10,"height":10,"src":"data:image/png;base64,AAAA"}"#);
     assert!(matches!(render_pdf(&t), Err(RenderError::Image(_))));
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// 只有文件头的 PNG：声明 width×height 的灰度图，数据段只有几个字节。
+fn png_header_only(width: u32, height: u32) -> String {
+    use base64::Engine;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        out.extend(&body);
+        out.extend(crc32(&body).to_be_bytes());
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend(width.to_be_bytes());
+    ihdr.extend(height.to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]); // 8 位灰度，不隔行
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    chunk(&mut png, b"IEND", &[]);
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    )
+}
+
+#[test]
+fn huge_image_is_rejected_before_decoding() {
+    // 10000x10000 解码后要 400 MB，按文件头里的尺寸直接拒绝。
+    let t = tpl(&format!(
+        r#"{{"type":"image","x":0,"y":0,"width":10,"height":10,"src":"{}"}}"#,
+        png_header_only(10_000, 10_000)
+    ));
+    match render_pdf(&t).map(|pdf| pdf.len()) {
+        Err(RenderError::Image(m)) => assert!(m.contains("像素"), "{m}"),
+        other => panic!("应拒绝超大图片：{other:?}"),
+    }
+}
+
+#[test]
+fn image_pixel_limit_is_fifty_megapixels() {
+    assert_eq!(MAX_IMAGE_PIXELS, 50_000_000);
+    let under = tpl(&format!(
+        r#"{{"type":"image","x":0,"y":0,"width":10,"height":10,"src":"{}"}}"#,
+        png_header_only(50_000, 1_000)
+    ));
+    let over = tpl(&format!(
+        r#"{{"type":"image","x":0,"y":0,"width":10,"height":10,"src":"{}"}}"#,
+        png_header_only(50_001, 1_000)
+    ));
+    // 刚好 5000 万像素不因尺寸被拒（数据段是空的，解码失败与否都不是尺寸错误）。
+    if let Err(RenderError::Image(m)) = render_pdf(&under) {
+        assert!(!m.contains("像素"), "{m}");
+    }
+    let over = render_pdf(&over).map(|pdf| pdf.len());
+    assert!(matches!(&over, Err(RenderError::Image(m)) if m.contains("像素")), "{over:?}");
+}
+
+#[test]
+fn rect_with_zero_stroke_width_has_no_outline() {
+    // Skia 把线宽 0 画成一像素的细线；线宽 0 应当不描边。
+    let png = render_png(
+        &tpl(r##"{"type":"rect","x":10,"y":10,"width":20,"height":10,"strokeWidth":0,"color":"#ff0000","fill":"#0000ff"}"##),
+        8.0,
+    )
+    .unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let reddish = |p: [u8; 4]| p[0] > 100 && p[0] > p[2];
+    for x in (9 * 8)..(31 * 8) {
+        for y in [10 * 8 - 1, 10 * 8, 20 * 8 - 1, 20 * 8] {
+            let p = img.get_pixel(x, y).0;
+            assert!(!reddish(p), "({x},{y}) 处有描边颜色 {p:?}");
+        }
+    }
+    for y in (9 * 8)..(21 * 8) {
+        for x in [10 * 8 - 1, 10 * 8, 30 * 8 - 1, 30 * 8] {
+            let p = img.get_pixel(x, y).0;
+            assert!(!reddish(p), "({x},{y}) 处有描边颜色 {p:?}");
+        }
+    }
 }
 
 type Mat = [f32; 6];

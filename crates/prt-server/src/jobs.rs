@@ -3,6 +3,7 @@
 use crate::HtmlRenderer;
 use prt_core::{Content, Orientation};
 use prt_print::{PrintBackend, PrintOptions};
+use prt_render::RenderError;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -299,6 +300,8 @@ pub fn page_size_mm(content: &Content) -> (f32, f32) {
 pub enum RenderFailure {
     /// 渲染器报告的错误。
     Failed(String),
+    /// 内容本身画不出来（图片损坏、条码无法编码等），是调用方的问题。
+    Invalid(String),
     /// 渲染过程 panic，不向外透露细节。
     Panicked,
     /// 超过时限。
@@ -308,7 +311,9 @@ pub enum RenderFailure {
 impl std::fmt::Display for RenderFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RenderFailure::Failed(m) => write!(f, "生成 PDF 失败：{m}"),
+            RenderFailure::Failed(m) | RenderFailure::Invalid(m) => {
+                write!(f, "生成 PDF 失败：{m}")
+            }
             RenderFailure::Panicked => write!(f, "生成 PDF 时发生内部错误"),
             RenderFailure::TimedOut(t) => {
                 write!(f, "生成 PDF 超时：{} 秒内没有完成", t.as_secs_f32())
@@ -336,20 +341,27 @@ pub async fn render(
     let result = match content {
         Content::Template { template } => {
             let task = tokio::task::spawn_blocking(move || {
-                prt_render::render_pdf(&template).map_err(|e| e.to_string())
+                prt_render::render_pdf(&template).map_err(|e| match e {
+                    RenderError::Image(_) | RenderError::Barcode(_) => {
+                        RenderFailure::Invalid(e.to_string())
+                    }
+                    _ => RenderFailure::Failed(e.to_string()),
+                })
             });
             tokio::time::timeout(timeout, task).await
         }
         Content::Html { html: source, page } => {
             let mut task = AbortOnDrop(tokio::spawn(async move {
-                html.html_to_pdf(&source, &page).await
+                html.html_to_pdf(&source, &page)
+                    .await
+                    .map_err(RenderFailure::Failed)
             }));
             tokio::time::timeout(timeout, &mut task.0).await
         }
     };
     match result {
         Ok(Ok(Ok(pdf))) => Ok(pdf),
-        Ok(Ok(Err(e))) => Err(RenderFailure::Failed(e)),
+        Ok(Ok(Err(e))) => Err(e),
         Ok(Err(_)) => Err(RenderFailure::Panicked),
         Err(_) => Err(RenderFailure::TimedOut(timeout)),
     }

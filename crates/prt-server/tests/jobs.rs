@@ -683,6 +683,69 @@ async fn html_render_failure_marks_job_failed() {
     assert!(f.backend.calls().is_empty());
 }
 
+fn template_with(item: Value) -> Value {
+    json!({
+        "kind": "template",
+        "template": { "version": 1, "page": { "width": 100, "height": 150 }, "items": [item] }
+    })
+}
+
+fn broken_image() -> Value {
+    template_with(json!({
+        "type": "image", "x": 0, "y": 0, "width": 10, "height": 10,
+        "src": "data:image/png;base64,AAAA"
+    }))
+}
+
+fn bad_ean13_check_digit() -> Value {
+    template_with(json!({
+        "type": "barcode", "x": 0, "y": 0, "width": 30, "height": 10,
+        "format": "ean13", "value": "6901234567890"
+    }))
+}
+
+#[tokio::test]
+async fn preview_with_undrawable_content_is_422() {
+    let f = fixture(Behavior::Succeed);
+    let app = router(f.deps);
+    let token = get_token(&app, ORIGIN_A).await;
+    for (content, what) in [(broken_image(), "图片"), (bad_ean13_check_digit(), "条码")] {
+        let resp = post(&app, "/v1/preview", ORIGIN_A, &token, &json!({ "content": content })).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "invalid");
+        assert!(body["message"].as_str().unwrap().contains(what), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn preview_html_renderer_failure_stays_500() {
+    let f = fixture_with(
+        FakeBackend::new(Behavior::Succeed),
+        FakeHtml::new(true, Duration::ZERO),
+    );
+    let app = router(f.deps);
+    let token = get_token(&app, ORIGIN_A).await;
+    let resp = post(&app, "/v1/preview", ORIGIN_A, &token, &json!({ "content": html_content() })).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(resp).await["error"], "render_failed");
+}
+
+#[tokio::test]
+async fn job_with_undrawable_content_fails_with_render_error_text() {
+    let f = fixture(Behavior::Succeed);
+    let app = router(f.deps);
+    let token = get_token(&app, ORIGIN_A).await;
+    let id = submit_ok(&app, &token, broken_image(), json!({})).await;
+    let job = wait_finished(&app, &token, &id).await;
+    assert_eq!(job["status"], "failed");
+    assert!(
+        job["error"].as_str().unwrap().starts_with("生成 PDF 失败：图片错误"),
+        "{job}"
+    );
+    assert!(f.backend.calls().is_empty());
+}
+
 #[tokio::test]
 async fn unknown_job_is_404() {
     let f = fixture(Behavior::Succeed);

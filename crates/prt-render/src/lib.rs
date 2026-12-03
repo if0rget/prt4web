@@ -9,7 +9,7 @@ use prt_core::{Template, PT_PER_MM};
 use skia_safe::{pdf, surfaces, Color, EncodedImageFormat};
 
 pub use barcode::{encode, Modules};
-pub use text::resolve_typeface;
+pub use image::MAX_IMAGE_PIXELS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {

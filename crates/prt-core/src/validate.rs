@@ -5,6 +5,15 @@ use crate::template::{BarcodeFormat, Content, HtmlPage, Item, Orientation, Page,
 const MAX_PAGE_MM: f32 = 5000.0;
 const MAX_ITEMS: usize = 2000;
 const MAX_FONT_SIZE: f32 = 500.0;
+/// 单个文字项的字符数上限。
+pub const MAX_TEXT_CHARS: usize = 100_000;
+/// 一个模板里所有文字项的字符总数上限。
+pub const MAX_TOTAL_TEXT_CHARS: usize = 1_000_000;
+
+/// Code128 的内容只能是可打印 ASCII（空格 0x20 到 `~` 0x7E）。
+pub fn is_code128_value(value: &str) -> bool {
+    value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidationError {
@@ -79,8 +88,19 @@ fn validate_template(t: &Template) -> Res {
             format!("打印项不能超过 {MAX_ITEMS} 个"),
         ));
     }
+    let mut total_chars = 0usize;
     for (i, item) in t.items.iter().enumerate() {
-        validate_item(&format!("template.items[{i}]"), item)?;
+        let path = format!("template.items[{i}]");
+        validate_item(&path, item)?;
+        if let Item::Text { text, .. } = item {
+            total_chars += text.chars().count();
+            if total_chars > MAX_TOTAL_TEXT_CHARS {
+                return Err(err(
+                    format!("{path}.text"),
+                    format!("模板里所有文字合计不能超过 {MAX_TOTAL_TEXT_CHARS} 个字符"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -124,8 +144,14 @@ fn rect_box(path: &str, x: f32, y: f32, w: f32, h: f32) -> Res {
 
 fn validate_item(path: &str, item: &Item) -> Res {
     match item {
-        Item::Text { x, y, width, height, font_size, color: c, .. } => {
+        Item::Text { x, y, width, height, text, font_size, color: c, .. } => {
             rect_box(path, *x, *y, *width, *height)?;
+            if text.chars().count() > MAX_TEXT_CHARS {
+                return Err(err(
+                    format!("{path}.text"),
+                    format!("单个文字项不能超过 {MAX_TEXT_CHARS} 个字符"),
+                ));
+            }
             if !(font_size.is_finite() && *font_size > 0.0 && *font_size <= MAX_FONT_SIZE) {
                 return Err(err(
                     format!("{path}.fontSize"),
@@ -156,6 +182,12 @@ fn validate_item(path: &str, item: &Item) -> Res {
                 return Err(err(
                     format!("{path}.value"),
                     "ean13 的内容必须是 12 或 13 位数字",
+                ));
+            }
+            if *format == BarcodeFormat::Code128 && !is_code128_value(value) {
+                return Err(err(
+                    format!("{path}.value"),
+                    "code128 的内容只能是可打印的 ASCII 字符（空格到 ~）",
                 ));
             }
             Ok(())

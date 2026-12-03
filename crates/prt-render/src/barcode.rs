@@ -22,6 +22,13 @@ pub fn encode(format: BarcodeFormat, value: &str) -> Result<Modules, RenderError
     match format {
         BarcodeFormat::Qrcode => encode_qr(value),
         BarcodeFormat::Code128 => {
+            // barcoders 把 À Ć Ɓ 当作切换字符集的标记，其他非 ASCII 字符也编不进字符集 B，
+            // 只接受可打印 ASCII，避免条码悄悄变成别的内容。
+            if !prt_core::is_code128_value(value) {
+                return Err(err(format!(
+                    "Code128 只能编码可打印的 ASCII 字符（空格到 ~），“{value}”不符合"
+                )));
+            }
             // Ɓ 是 barcoders 里“字符集 B”的起始标记，支持 ASCII 可打印字符。
             let bars = barcoders::sym::code128::Code128::new(format!("Ɓ{value}"))
                 .map_err(|e| err(format!("Code128 无法编码“{value}”：{e}")))?

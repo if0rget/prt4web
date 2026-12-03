@@ -58,6 +58,19 @@ fn code128_rejects_unencodable_value() {
 }
 
 #[test]
+fn code128_accepts_only_printable_ascii() {
+    // barcoders 把 À Ć Ɓ 当作切换字符集的标记，会悄悄编码成别的内容。
+    for value in ["AÀB", "AĆB", "AƁB", "A\tB", "A\u{7f}B", "é"] {
+        assert!(
+            matches!(encode(BarcodeFormat::Code128, value), Err(RenderError::Barcode(_))),
+            "{value:?} 应被拒绝"
+        );
+    }
+    let all_printable: String = (0x20u8..=0x7e).map(char::from).collect();
+    encode(BarcodeFormat::Code128, &all_printable).unwrap();
+}
+
+#[test]
 fn qr_has_four_module_quiet_zone_and_is_square() {
     let m = encode(BarcodeFormat::Qrcode, "hello").unwrap();
     assert_eq!(m.width, m.height);
