@@ -94,6 +94,7 @@ pnpm --filter @prt4web/sdk test   # SDK
 # 真实 CUPS：需要 cupsd、cups-pdf，且 PDF 是默认打印机（sudo lpadmin -d PDF）
 cargo test -p prt-print -- --ignored --nocapture
 # 端到端：启动 Agent，用 /v1/preview 把中文 HTML 渲染成 PDF 并检查纸张尺寸
+# （Agent 是单实例的，运行前先退出已经在跑的 Agent）
 pnpm --filter agent tauri build --debug --no-bundle && scripts/ci-e2e.sh
 ```
 

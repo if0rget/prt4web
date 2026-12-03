@@ -796,7 +796,7 @@ cargo run -q -p pdfinfo -- /tmp/out.pdf
 
 - [ ] **Step 1：写示例页和脚本。**
 - [ ] **Step 2：浏览器里走一遍。** 启动 Agent 和 `pnpm example`，打开 `http://localhost:5500/examples/basic/`。预期：弹出授权窗口 → 允许后列出打印机 → 两个任务的预览都能显示 PDF，中文、图片、二维码都在。
-- [ ] **Step 3：真实出纸验证（需要用户先装 CUPS）。** 本机目前没有 CUPS，请用户执行 `sudo apt install cups cups-pdf`。之后示例页的打印机列表应出现 `PDF`；点 `打印`，状态依次显示 `rendering → printing → done`，`~/PDF/` 下出现文件，用 `cargo run -q -p pdfinfo` 检查页面尺寸是 `100.0x150.0`。用户拒绝安装或环境不支持时，在报告里写明这一步未验证，不要标记为通过。
+- [ ] **Step 3：真实出纸验证（需要用户先装 CUPS）。** 本机目前没有 CUPS，请用户执行 `sudo apt install cups printer-driver-cups-pdf`。之后示例页的打印机列表应出现 `PDF`；点 `打印`，状态依次显示 `rendering → printing → done`，`~/PDF/` 下出现文件，用 `cargo run -q -p pdfinfo` 检查页面尺寸是 `100.0x150.0`。用户拒绝安装或环境不支持时，在报告里写明这一步未验证，不要标记为通过。
 - [ ] **Step 4：记录浏览器连通性** `docs/findings/browser-connectivity.md`。本机能测的只有 `http://localhost` 页面访问 `127.0.0.1` 这一种情况，如实记录。文档里列出还需要用户在真实环境补测的矩阵（Chrome、Edge、Firefox、Safari × HTTPS 公网页面 × HTTP 与 WebSocket），每格留空待填，并写明测试步骤。
 - [ ] **Step 5：README 加"本地开发"一节**：系统依赖、`pnpm install`、启动 Agent、运行示例、跑测试的命令。
 - [ ] **Step 6：提交。** `git commit -m "feat: 示例页与端到端验证记录"`
