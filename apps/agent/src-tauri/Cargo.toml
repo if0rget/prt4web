@@ -1,0 +1,34 @@
+[package]
+name = "prt4web-agent"
+version = "0.1.0"
+description = "prt4web 本机打印代理"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# 库名与可执行文件名不同，避免 Windows 上的命名冲突（rust-lang/cargo#8519）。
+name = "prt4web_agent_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "prt4web-agent"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+async-trait = "0.1.92"
+getrandom = "0.4.3"
+prt-core = { version = "0.1.0", path = "../../../crates/prt-core" }
+prt-print = { version = "0.1.0", path = "../../../crates/prt-print" }
+prt-server = { version = "0.1.0", path = "../../../crates/prt-server" }
+serde = { version = "1.0.229", features = ["derive"] }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
+tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["time", "macros", "rt-multi-thread"] }

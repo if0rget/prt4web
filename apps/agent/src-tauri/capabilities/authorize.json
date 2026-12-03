@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "authorize",
+  "description": "授权窗口：读取并答复自己对应的那次授权询问",
+  "windows": ["authorize-*"],
+  "permissions": [
+    "allow-authorization-origin",
+    "allow-resolve-authorization"
+  ]
+}

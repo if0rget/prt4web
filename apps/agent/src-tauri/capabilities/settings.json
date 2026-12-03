@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings",
+  "description": "设置窗口：查看服务状态、管理已授权来源和开机自启",
+  "windows": ["settings"],
+  "permissions": [
+    "core:app:allow-version",
+    "allow-server-port",
+    "allow-list-origins",
+    "allow-revoke-origin",
+    "allow-autostart-enabled",
+    "allow-set-autostart"
+  ]
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-authorization-origin"
+description = "Enables the authorization_origin command without any pre-configured scope."
+commands.allow = ["authorization_origin"]
+
+[[permission]]
+identifier = "deny-authorization-origin"
+description = "Denies the authorization_origin command without any pre-configured scope."
+commands.deny = ["authorization_origin"]
