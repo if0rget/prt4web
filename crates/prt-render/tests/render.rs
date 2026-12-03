@@ -143,3 +143,71 @@ fn broken_image_is_an_error_not_a_panic() {
     let t = tpl(r#"{"type":"image","x":0,"y":0,"width":10,"height":10,"src":"data:image/png;base64,AAAA"}"#);
     assert!(matches!(render_pdf(&t), Err(RenderError::Image(_))));
 }
+
+type Mat = [f32; 6];
+/// PDF 行向量约定：先应用 m，再应用 ctm。
+fn mat_mul(m: Mat, ctm: Mat) -> Mat {
+    [
+        m[0] * ctm[0] + m[1] * ctm[2],
+        m[0] * ctm[1] + m[1] * ctm[3],
+        m[2] * ctm[0] + m[3] * ctm[2],
+        m[2] * ctm[1] + m[3] * ctm[3],
+        m[4] * ctm[0] + m[5] * ctm[2] + ctm[4],
+        m[4] * ctm[1] + m[5] * ctm[3] + ctm[5],
+    ]
+}
+
+/// 解析 PDF 内容流，返回第一个 `re` 矩形的左上角和右下角，
+/// 以页面（最终 MediaBox）左上角为原点、向下为正、单位 pt。
+fn first_rect_in_page_pt(pdf: &[u8]) -> ((f32, f32), (f32, f32)) {
+    let doc = lopdf::Document::load_mem(pdf).unwrap();
+    let id = *doc.get_pages().values().next().unwrap();
+    let mb = doc.get_dictionary(id).unwrap().get(b"MediaBox").unwrap().as_array().unwrap().clone();
+    let n = |i: usize| mb[i].as_float().unwrap();
+    let (llx, ury) = (n(0), n(3));
+    let content = lopdf::content::Content::decode(&doc.get_page_content(id)).unwrap();
+    let mut ctm: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for op in &content.operations {
+        let f = |i: usize| op.operands[i].as_float().unwrap();
+        match op.operator.as_str() {
+            "cm" => ctm = mat_mul([f(0), f(1), f(2), f(3), f(4), f(5)], ctm),
+            "re" => {
+                let (x, y, w, h) = (f(0), f(1), f(2), f(3));
+                let t = |px: f32, py: f32| {
+                    let (ux, uy) = (ctm[0] * px + ctm[2] * py + ctm[4], ctm[1] * px + ctm[3] * py + ctm[5]);
+                    (ux - llx, ury - uy)
+                };
+                let (a, b) = (t(x, y), t(x + w, y + h));
+                return ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+            }
+            _ => {}
+        }
+    }
+    panic!("内容流里没有矩形");
+}
+
+fn assert_rect_position(y_mm: f32) {
+    let t = tpl(&format!(
+        r##"{{"type":"rect","x":10,"y":{y_mm},"width":20,"height":10,"color":"#000","fill":"#000"}}"##
+    ));
+    let (tl, br) = first_rect_in_page_pt(&render_pdf(&t).unwrap());
+    let pt = |mm: f32| mm * 72.0 / 25.4;
+    for (got, want, what) in [
+        (tl.0, pt(10.0), "左"),
+        (tl.1, pt(y_mm), "上"),
+        (br.0, pt(30.0), "右"),
+        (br.1, pt(y_mm + 10.0), "下"),
+    ] {
+        assert!((got - want).abs() < 0.1, "y={y_mm}mm 矩形{what}边 {got}pt，期望 {want}pt");
+    }
+}
+
+#[test]
+fn pdf_rect_at_page_top_lands_at_exact_position() {
+    assert_rect_position(0.0);
+}
+
+#[test]
+fn pdf_rect_further_down_lands_at_exact_position() {
+    assert_rect_position(100.0);
+}
