@@ -2,11 +2,15 @@
 //!
 //! 安全层：只接受发往本机地址的请求（Host 校验），按网页来源（Origin）向用户申请授权，
 //! 授权后签发只存在内存中的令牌，受保护的接口凭令牌访问。
+//!
+//! 业务接口：预览（`/v1/preview`）、打印任务（`/v1/jobs`）和任务状态推送（`/v1/ws`）。
 
 pub mod allowlist;
 pub mod auth;
+pub mod jobs;
 pub mod routes;
 pub mod security;
+pub mod ws;
 
 pub use allowlist::Allowlist;
 pub use auth::Authorizer;
@@ -14,10 +18,12 @@ pub use security::{AuthorizedOrigin, HostPolicy};
 
 use async_trait::async_trait;
 use auth::{PendingAuths, TokenStore};
+use jobs::JobStore;
 use prt_print::PrintBackend;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// 依次尝试的 HTTP 端口。
 pub const PORTS: [u16; 3] = [17521, 17522, 17523];
@@ -27,6 +33,9 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 用户拒绝某个来源后，该来源不再弹出询问的默认时长。
 pub const DENY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// 同时生成预览的数量上限，更多的预览请求排队等待。
+pub const MAX_PREVIEWS: usize = 2;
 
 /// 把 HTML 渲染成 PDF（桌面端用内置浏览器实现）。
 #[async_trait]
@@ -43,8 +52,8 @@ pub struct ServerDeps {
     pub allowlist: Arc<Allowlist>,
 }
 
-/// 服务的共享状态。克隆共享同一份令牌表和进行中的授权询问，
-/// 因此用同一个 `AppState` 构建的多个路由（多个监听端口）彼此认可令牌。
+/// 服务的共享状态。克隆共享同一份令牌表、进行中的授权询问、任务表和状态广播，
+/// 因此用同一个 `AppState` 构建的多个路由（多个监听端口）彼此认可令牌、看到同样的任务。
 #[derive(Clone)]
 pub struct AppState {
     pub deps: ServerDeps,
@@ -52,12 +61,17 @@ pub struct AppState {
     pub(crate) pending: Arc<PendingAuths>,
     pub(crate) auth_timeout: Duration,
     pub(crate) deny_cooldown: Duration,
+    pub(crate) jobs: Arc<JobStore>,
+    pub(crate) previews: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(deps: ServerDeps) -> Self {
+        let jobs = Arc::new(JobStore::new(deps.backend.clone(), deps.html.clone()));
         Self {
             deps,
+            jobs,
+            previews: Arc::new(Semaphore::new(MAX_PREVIEWS)),
             tokens: Arc::default(),
             pending: Arc::default(),
             auth_timeout: AUTH_TIMEOUT,

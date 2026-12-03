@@ -121,7 +121,7 @@ impl<S: Send + Sync> FromRequestParts<S> for RequestOrigin {
 #[derive(Debug, Clone)]
 pub struct AuthorizedOrigin(pub String);
 
-fn origin_of(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn origin_of(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -194,6 +194,14 @@ pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Re
     resp
 }
 
+/// 令牌存在、属于 `origin`，且该来源仍在允许列表里。
+pub(crate) fn token_valid(state: &AppState, token: &str, origin: &str) -> bool {
+    state
+        .tokens
+        .origin_of(token)
+        .is_some_and(|owner| owner == origin && state.deps.allowlist.contains(origin))
+}
+
 /// 受保护接口：要求 `Authorization: Bearer <令牌>`，令牌属于请求的来源，且该来源仍在允许列表里。
 pub async fn require_token(
     State(state): State<AppState>,
@@ -208,16 +216,8 @@ pub async fn require_token(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let valid = token
-        .and_then(|t| state.tokens.origin_of(t))
-        .is_some_and(|owner| owner == origin && state.deps.allowlist.contains(&origin));
-    if !valid {
-        return ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "令牌无效或已失效，请重新申请授权",
-        )
-        .into_response();
+    if !token.is_some_and(|t| token_valid(&state, t, &origin)) {
+        return ApiError::unauthorized().into_response();
     }
     req.extensions_mut().insert(AuthorizedOrigin(origin));
     next.run(req).await
