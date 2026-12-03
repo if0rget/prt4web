@@ -43,6 +43,8 @@ pub fn authorization_origin(
 }
 
 /// 答复授权询问。窗口随询问结束由授权方关闭。
+///
+/// 窗口出现不足 [`crate::authorizer::MIN_ALLOW_AGE`] 时“允许”会被拒绝，询问继续等待。
 #[tauri::command]
 pub fn resolve_authorization(
     window: WebviewWindow,
@@ -51,8 +53,13 @@ pub fn resolve_authorization(
     allow: bool,
 ) -> Result<(), String> {
     require_authorize_window(&window, &id)?;
-    pending.resolve(&id, allow);
-    Ok(())
+    if pending.resolve(&id, allow) {
+        Ok(())
+    } else if allow && pending.origin_of(&id).is_some() {
+        Err("请稍候再点“允许”".to_string())
+    } else {
+        Err("该授权请求已失效".to_string())
+    }
 }
 
 #[tauri::command]

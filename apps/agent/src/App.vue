@@ -42,14 +42,8 @@ button {
   cursor: pointer;
 }
 
-button.primary {
-  background: #1f6feb;
-  border-color: #1f6feb;
-  color: #ffffff;
-}
-
 button:disabled {
-  opacity: 0.6;
-  cursor: default;
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

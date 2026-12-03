@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::oneshot;
 
@@ -17,38 +18,83 @@ pub fn window_label(id: &str) -> String {
     format!("{WINDOW_PREFIX}{id}")
 }
 
-/// 进行中的授权询问：id → (来源, 答复通道)。与窗口无关，可单独测试。
-#[derive(Default)]
+/// 授权窗口出现后，至少过这么久才接受“允许”。
+///
+/// 弹窗时机由网页控制：网页可以诱导用户连续点击，再恰好在点击位置弹出授权窗口，
+/// 让一次本来要点在浏览器里的点击落在“允许”上。“拒绝”不受此限制。
+pub const MIN_ALLOW_AGE: Duration = Duration::from_millis(1000);
+
+struct Entry {
+    origin: String,
+    answer: oneshot::Sender<bool>,
+    /// 开始计算“允许”最短等待时间的时刻（授权窗口建好的时刻）。
+    shown_at: Instant,
+}
+
+/// 进行中的授权询问：id → (来源, 答复通道, 窗口出现时刻)。与窗口无关，可单独测试。
 pub struct PendingAuthorizations {
-    entries: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
+    entries: Mutex<HashMap<String, Entry>>,
+    min_allow_age: Duration,
+}
+
+impl Default for PendingAuthorizations {
+    fn default() -> Self {
+        Self::with_min_allow_age(MIN_ALLOW_AGE)
+    }
 }
 
 impl PendingAuthorizations {
+    /// 指定窗口出现后多久才接受“允许”（默认 [`MIN_ALLOW_AGE`]）。
+    pub fn with_min_allow_age(min_allow_age: Duration) -> Self {
+        Self {
+            entries: Mutex::default(),
+            min_allow_age,
+        }
+    }
+
     /// 登记一次询问，返回随机 id（32 字节的小写十六进制）和等待答复的接收端。
     pub fn create(&self, origin: &str) -> (String, oneshot::Receiver<bool>) {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).expect("系统随机数源不可用");
         let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let (tx, rx) = oneshot::channel();
-        self.lock().insert(id.clone(), (origin.to_string(), tx));
+        self.lock().insert(
+            id.clone(),
+            Entry {
+                origin: origin.to_string(),
+                answer: tx,
+                shown_at: Instant::now(),
+            },
+        );
         (id, rx)
+    }
+
+    /// 授权窗口建好后调用：“允许”的最短等待时间从此刻重新计算。
+    pub fn mark_window_created(&self, id: &str) {
+        if let Some(entry) = self.lock().get_mut(id) {
+            entry.shown_at = Instant::now();
+        }
     }
 
     /// 询问的来源；询问已答复或已撤销时为 None。
     pub fn origin_of(&self, id: &str) -> Option<String> {
-        self.lock().get(id).map(|(origin, _)| origin.clone())
+        self.lock().get(id).map(|entry| entry.origin.clone())
     }
 
-    /// 送出答复并移除条目。id 不存在（从未登记、已答复或已撤销）时返回 false。
+    /// 送出答复并移除条目。id 不存在（从未登记、已答复或已撤销）时返回 false；
+    /// 窗口出现还不到最短等待时间就“允许”时也返回 false，条目保留、继续等待答复。
     pub fn resolve(&self, id: &str, allow: bool) -> bool {
-        match self.lock().remove(id) {
-            Some((_, tx)) => {
-                // 接收端已丢弃说明询问已经结束，答复无人需要，忽略即可。
-                let _ = tx.send(allow);
-                true
-            }
-            None => false,
+        let mut entries = self.lock();
+        let Some(entry) = entries.get(id) else {
+            return false;
+        };
+        if allow && entry.shown_at.elapsed() < self.min_allow_age {
+            return false;
         }
+        let entry = entries.remove(id).expect("条目刚刚查到");
+        // 接收端已丢弃说明询问已经结束，答复无人需要，忽略即可。
+        let _ = entry.answer.send(allow);
+        true
     }
 
     /// 不答复直接撤销。接收端会得到错误，调用方按拒绝处理。
@@ -56,7 +102,7 @@ impl PendingAuthorizations {
         self.lock().remove(id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, oneshot::Sender<bool>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -134,6 +180,7 @@ impl prt_server::Authorizer for DialogAuthorizer {
                 return false;
             }
         };
+        self.pending.mark_window_created(&id);
         eprintln!("已打开授权窗口 {label}，来源 {origin}");
 
         // 用户直接关掉窗口等同拒绝。条目已答复或已撤销时这里什么也不做。
@@ -155,7 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_delivers_answer() {
-        let pending = PendingAuthorizations::default();
+        let pending = PendingAuthorizations::with_min_allow_age(Duration::ZERO);
         let (id, rx) = pending.create("http://localhost:5500");
         assert_eq!(
             pending.origin_of(&id).as_deref(),
@@ -220,5 +267,49 @@ mod tests {
         assert!(cleaned.load(Ordering::SeqCst));
         // 窗口晚到的答复不会生效。
         assert!(!pending.resolve(&id, true));
+    }
+
+    #[tokio::test]
+    async fn allow_before_min_age_is_refused_and_stays_pending() {
+        let pending = PendingAuthorizations::with_min_allow_age(Duration::from_secs(60));
+        let (id, mut rx) = pending.create("http://a.example");
+        assert!(!pending.resolve(&id, true));
+        assert_eq!(pending.origin_of(&id).as_deref(), Some("http://a.example"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn allow_after_min_age_succeeds() {
+        let pending = PendingAuthorizations::with_min_allow_age(Duration::from_millis(20));
+        let (id, rx) = pending.create("http://a.example");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(pending.resolve(&id, true));
+        assert_eq!(rx.await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn deny_before_min_age_succeeds() {
+        let pending = PendingAuthorizations::with_min_allow_age(Duration::from_secs(60));
+        let (id, rx) = pending.create("http://a.example");
+        assert!(pending.resolve(&id, false));
+        assert_eq!(rx.await, Ok(false));
+        assert_eq!(pending.origin_of(&id), None);
+    }
+
+    #[tokio::test]
+    async fn window_created_restarts_min_age() {
+        let pending = PendingAuthorizations::with_min_allow_age(Duration::from_millis(40));
+        let (id, _rx) = pending.create("http://a.example");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 窗口建好的时刻才开始计时。
+        pending.mark_window_created(&id);
+        assert!(!pending.resolve(&id, true));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pending.resolve(&id, true));
+    }
+
+    #[test]
+    fn default_min_allow_age_is_one_second() {
+        assert_eq!(MIN_ALLOW_AGE, Duration::from_millis(1000));
     }
 }
