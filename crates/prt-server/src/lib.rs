@@ -1,0 +1,108 @@
+//! 本地 HTTP 服务：网页通过它驱动本机打印机。
+//!
+//! 安全层：只接受发往本机地址的请求（Host 校验），按网页来源（Origin）向用户申请授权，
+//! 授权后签发只存在内存中的令牌，受保护的接口凭令牌访问。
+
+pub mod allowlist;
+pub mod auth;
+pub mod routes;
+pub mod security;
+
+pub use allowlist::Allowlist;
+pub use auth::Authorizer;
+pub use security::{AuthorizedOrigin, HostPolicy};
+
+use async_trait::async_trait;
+use auth::{PendingAuths, TokenStore};
+use prt_print::PrintBackend;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 依次尝试的 HTTP 端口。
+pub const PORTS: [u16; 3] = [17521, 17522, 17523];
+
+/// 等待用户答复授权询问的默认时长。
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 把 HTML 渲染成 PDF（桌面端用内置浏览器实现）。
+#[async_trait]
+pub trait HtmlRenderer: Send + Sync {
+    async fn html_to_pdf(&self, html: &str, page: &prt_core::HtmlPage) -> Result<Vec<u8>, String>;
+}
+
+/// 服务依赖的外部能力。
+#[derive(Clone)]
+pub struct ServerDeps {
+    pub backend: Arc<dyn PrintBackend>,
+    pub authorizer: Arc<dyn Authorizer>,
+    pub html: Arc<dyn HtmlRenderer>,
+    pub allowlist: Arc<Allowlist>,
+}
+
+/// 服务的共享状态。克隆共享同一份令牌表和进行中的授权询问，
+/// 因此用同一个 `AppState` 构建的多个路由（多个监听端口）彼此认可令牌。
+#[derive(Clone)]
+pub struct AppState {
+    pub deps: ServerDeps,
+    pub(crate) tokens: Arc<TokenStore>,
+    pub(crate) pending: Arc<PendingAuths>,
+    pub(crate) auth_timeout: Duration,
+}
+
+impl AppState {
+    pub fn new(deps: ServerDeps) -> Self {
+        Self {
+            deps,
+            tokens: Arc::default(),
+            pending: Arc::default(),
+            auth_timeout: AUTH_TIMEOUT,
+        }
+    }
+
+    /// 修改等待用户答复的时长（默认 60 秒）。
+    pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_timeout = timeout;
+        self
+    }
+}
+
+/// 用新的状态构建路由，Host 只接受 `127.0.0.1` / `localhost`（任意端口）。
+pub fn router(deps: ServerDeps) -> axum::Router {
+    router_with_state(AppState::new(deps))
+}
+
+/// 用给定状态构建路由，Host 只接受 `127.0.0.1` / `localhost`（任意端口）。
+pub fn router_with_state(state: AppState) -> axum::Router {
+    router_with_hosts(state, HostPolicy::loopback(None))
+}
+
+/// 用给定状态和 Host 规则构建路由。
+pub fn router_with_hosts(state: AppState, hosts: HostPolicy) -> axum::Router {
+    routes::build(state, hosts)
+}
+
+/// 依次尝试 ports，绑定到 127.0.0.1，返回实际端口。
+pub async fn serve(
+    deps: ServerDeps,
+    ports: &[u16],
+) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
+    let mut last_err = None;
+    for &port in ports {
+        match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => {
+                let app = router_with_hosts(AppState::new(deps), HostPolicy::loopback(Some(port)));
+                let handle = tokio::spawn(async move {
+                    if let Err(e) = axum::serve(listener, app).await {
+                        eprintln!("本地服务异常退出：{e}");
+                    }
+                });
+                return Ok((port, handle));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "没有可尝试的端口")
+    }))
+}
