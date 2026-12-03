@@ -17,7 +17,7 @@
 没有打印机时，“打印机”下拉框为空，点“打印”会得到失败任务和中文错误提示。要验证真实出纸：
 
 ```bash
-sudo apt install cups cups-pdf
+sudo apt install cups printer-driver-cups-pdf   # 旧版本里包名是 cups-pdf
 ```
 
 然后重启 Agent，刷新示例页：

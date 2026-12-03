@@ -54,7 +54,7 @@ sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
 # 中文字体（模板和 HTML 里的中文、以及测试都需要）
 sudo apt install fonts-noto-cjk
 # 打印：CUPS 与虚拟 PDF 打印机（用于验证真实出纸）
-sudo apt install cups cups-pdf
+sudo apt install cups printer-driver-cups-pdf   # 旧版本里包名是 cups-pdf
 ```
 
 另需 Rust（stable）、Node.js 和 pnpm。

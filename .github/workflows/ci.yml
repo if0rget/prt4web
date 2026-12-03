@@ -73,9 +73,17 @@ jobs:
 
       # 以下几步只在 Ubuntu 上跑：真实 CUPS（cups-pdf 虚拟打印机）和中文环境下的 HTML 渲染。
       # 用 !cancelled()，前一步失败时后面几步照样跑，方便一次看到全部结果（任务仍记为失败）。
-      - name: Install CUPS and cups-pdf
+      - name: Refresh apt index
         if: matrix.name == 'linux' && !cancelled()
-        run: sudo apt-get install -y cups cups-pdf
+        run: sudo apt-get update
+
+      - name: Install CUPS
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y cups
+
+      - name: Install cups-pdf
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y printer-driver-cups-pdf
 
       - name: Start CUPS
         if: matrix.name == 'linux' && !cancelled()
