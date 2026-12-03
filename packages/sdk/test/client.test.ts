@@ -304,3 +304,142 @@ describe("on", () => {
     client.close();
   });
 });
+
+describe("生命周期与失败处理", () => {
+  const fakeTimers = () =>
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const queuedJob = (id: string) => () => json({ id, status: "queued" }, 202);
+
+  it("WebSocket 失败后再次 print() 会重连，连不上则继续轮询并结算", async () => {
+    fakeTimers();
+    FakeWebSocket.autoError = true;
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": [queuedJob("j1"), queuedJob("j2")],
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => json({ id: "j1", status: "done" }),
+      "GET 127.0.0.1:17521/v1/jobs/j2": [
+        () => json({ id: "j2", status: "queued" }),
+        () => json({ id: "j2", status: "done" }),
+      ],
+    });
+    const client = await connect();
+    const p1 = client.print(content);
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(p1).resolves.toMatchObject({ id: "j1" });
+    const p2 = client.print(content);
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(p2).resolves.toMatchObject({ id: "j2", status: "done" });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("WebSocket 打开后掉线，下一次 print() 重新建立连接", async () => {
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": [queuedJob("j1"), queuedJob("j2")],
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => json({ id: "j1", status: "queued" }),
+      "GET 127.0.0.1:17521/v1/jobs/j2": () => json({ id: "j2", status: "queued" }),
+    });
+    const client = await connect();
+    const p1 = client.print(content);
+    await tick();
+    FakeWebSocket.instances[0]!.push({ id: "j1", status: "done" });
+    await p1;
+    FakeWebSocket.instances[0]!.onclose?.({}); // 无挂起任务时掉线
+    const p2 = client.print(content);
+    await tick();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1]!.push({ id: "j2", status: "done" });
+    await expect(p2).resolves.toMatchObject({ id: "j2" });
+  });
+
+  it("POST 期间 close()：print 以 closed 拒绝，且不建立 WebSocket 或定时器", async () => {
+    fakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": async () => {
+        await gate;
+        return json({ id: "j1", status: "queued" }, 202);
+      },
+    });
+    const client = await connect();
+    const p = client.print(content);
+    const assertion = expect(p).rejects.toMatchObject({ status: 0, code: "closed" });
+    await vi.advanceTimersByTimeAsync(10);
+    client.close();
+    release();
+    await assertion;
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("轮询连续 5 次失败后以 network 错误拒绝并停止轮询", async () => {
+    fakeTimers();
+    FakeWebSocket.autoError = true;
+    const f = stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": queuedJob("j1"),
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => {
+        throw new TypeError("connection refused");
+      },
+    });
+    const client = await connect();
+    const p = client.print(content);
+    const assertion = expect(p).rejects.toMatchObject({ status: 0, code: "network" });
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(f.count("GET 127.0.0.1:17521/v1/jobs/j1")).toBe(5);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("轮询中 401 重试后仍 401 时立即拒绝", async () => {
+    fakeTimers();
+    FakeWebSocket.autoError = true;
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": queuedJob("j1"),
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => json({ error: "unauthorized", message: "x" }, 401),
+    });
+    const client = await connect();
+    const p = client.print(content);
+    const assertion = expect(p).rejects.toMatchObject({ status: 401 });
+    await vi.advanceTimersByTimeAsync(10);
+    await assertion;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("轮询中重新授权被拒绝时立即以 AuthorizationDeniedError 拒绝", async () => {
+    fakeTimers();
+    FakeWebSocket.autoError = true;
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/auth/request": [auth, () => json({ error: "denied", message: "x" }, 403)],
+      "POST 127.0.0.1:17521/v1/jobs": queuedJob("j1"),
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => json({ error: "unauthorized", message: "x" }, 401),
+    });
+    const client = await connect();
+    const p = client.print(content);
+    const assertion = expect(p).rejects.toBeInstanceOf(AuthorizationDeniedError);
+    await vi.advanceTimersByTimeAsync(10);
+    await assertion;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("抛错的 on('job') 监听器不影响 print() 结算", async () => {
+    stubFetch({
+      ...okRoutes,
+      "POST 127.0.0.1:17521/v1/jobs": queuedJob("j1"),
+      "GET 127.0.0.1:17521/v1/jobs/j1": () => json({ id: "j1", status: "queued" }),
+    });
+    const client = await connect();
+    client.on("job", () => {
+      throw new Error("boom");
+    });
+    const p = client.print(content);
+    await tick();
+    FakeWebSocket.instances[0]!.push({ id: "j1", status: "done" });
+    await expect(p).resolves.toMatchObject({ status: "done" });
+  });
+});

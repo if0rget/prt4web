@@ -8,6 +8,8 @@ import {
 import type { ConnectOptions, Content, Job, PrintOptions, Printer } from "./types";
 
 const POLL_INTERVAL_MS = 500;
+/** 轮询时同一任务连续失败多少次后放弃。 */
+const MAX_POLL_FAILURES = 5;
 
 interface Pending {
   resolve: (job: Job) => void;
@@ -85,6 +87,7 @@ export class Client {
   private socketState: SocketState = "idle";
   private socketReady: Promise<void> | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private readonly failures = new Map<string, number>();
   private closed = false;
 
   /** @internal 请使用 connect()。 */
@@ -108,6 +111,7 @@ export class Client {
     this.assertOpen();
     const res = await this.request("POST", "/v1/jobs", { content, options });
     const job = (await res.json()) as Job;
+    this.assertOpen(); // POST 期间 close() 了：不再建立 WebSocket 或定时器
     if (isTerminal(job)) return settleNow(job);
 
     const done = new Promise<Job>((resolve, reject) => {
@@ -136,6 +140,7 @@ export class Client {
     const err = () => new AgentError(0, "closed", "客户端已关闭");
     for (const p of this.pending.values()) p.reject(err());
     this.pending.clear();
+    this.failures.clear();
     this.listeners.clear();
   }
 
@@ -168,12 +173,17 @@ export class Client {
   }
 
   private handleJob(job: Job): void {
-    for (const l of [...this.listeners]) l(job);
+    for (const l of [...this.listeners]) {
+      try {
+        l(job);
+      } catch {
+        // 监听器抛错不能影响 print() 的结算
+      }
+    }
     if (!isTerminal(job)) return;
     const p = this.pending.get(job.id);
     if (!p) return;
-    this.pending.delete(job.id);
-    if (this.pending.size === 0) this.stopPolling();
+    this.drop(job.id);
     if (job.status === "failed") p.reject(new PrintFailedError(job));
     else p.resolve(job);
   }
@@ -182,18 +192,32 @@ export class Client {
     if (!this.pending.has(id)) return;
     try {
       const res = await this.request("GET", `/v1/jobs/${encodeURIComponent(id)}`);
-      this.handleJob((await res.json()) as Job);
+      const job = (await res.json()) as Job;
+      this.failures.delete(id);
+      this.handleJob(job);
     } catch (e) {
-      // 轮询期间的暂时性错误忽略，下个周期重试；404 说明任务不存在，直接失败。
-      if (e instanceof AgentError && e.status === 404) {
+      // 授权失败、401（重试后）、404 是终局；其余视为暂时性错误，连续失败 N 次后放弃。
+      const fatal =
+        e instanceof AuthorizationDeniedError ||
+        (e instanceof AgentError && (e.status === 401 || e.status === 404));
+      const count = (this.failures.get(id) ?? 0) + 1;
+      this.failures.set(id, count);
+      if (fatal || count >= MAX_POLL_FAILURES) {
         const p = this.pending.get(id);
-        this.pending.delete(id);
+        this.drop(id);
         p?.reject(e);
       }
     }
   }
 
+  private drop(id: string): void {
+    this.pending.delete(id);
+    this.failures.delete(id);
+    if (this.pending.size === 0) this.stopPolling();
+  }
+
   private ensureSocket(): Promise<void> {
+    if (this.closed) return Promise.resolve();
     if (this.socketReady) return this.socketReady;
     this.socketReady = new Promise<void>((resolve) => {
       let ws: WebSocket;
@@ -219,7 +243,7 @@ export class Client {
         }
       };
       const lost = () => {
-        if (this.closed || this.socketState === "failed") return;
+        if (this.closed || this.socket !== ws) return; // 已关闭或是过期的套接字
         this.fallBackToPolling();
         resolve();
       };
@@ -230,8 +254,10 @@ export class Client {
   }
 
   private fallBackToPolling(): void {
+    // 清掉缓存，下一次 print() 会重新尝试连接；期间有挂起任务就轮询。
     this.socketState = "failed";
     this.socket = undefined;
+    this.socketReady = undefined;
     if (this.closed || this.pollTimer || this.pending.size === 0) return;
     this.pollTimer = setInterval(() => {
       for (const id of [...this.pending.keys()]) void this.refresh(id);
