@@ -118,7 +118,9 @@ export class Client {
       this.pending.set(job.id, { resolve, reject });
     });
     // 先登记再订阅，订阅完成后补查一次，避免漏掉 POST 与订阅之间到达的状态。
-    void this.ensureSocket().then(() => this.refresh(job.id));
+    const ready = this.ensureSocket();
+    if (!this.socket) this.ensurePolling(); // 无存活套接字时也要有人轮询
+    void ready.then(() => this.refresh(job.id));
     return done;
   }
 
@@ -216,20 +218,28 @@ export class Client {
     if (this.pending.size === 0) this.stopPolling();
   }
 
+  /**
+   * 不变量：没有存活的套接字且有挂起任务 => 轮询在运行。
+   * socketReady 只在套接字存活期间被缓存；套接字丢失时一并清除。
+   */
   private ensureSocket(): Promise<void> {
     if (this.closed) return Promise.resolve();
     if (this.socketReady) return this.socketReady;
-    this.socketReady = new Promise<void>((resolve) => {
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(`ws://${this.hostPort}/v1/ws?token=${this.token}`);
-      } catch {
-        this.fallBackToPolling();
-        resolve();
-        return;
-      }
-      this.socket = ws;
-      this.socketState = "connecting";
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`ws://${this.hostPort}/v1/ws?token=${this.token}`);
+    } catch {
+      this.fallBackToPolling();
+      return Promise.resolve();
+    }
+    // 构造期间同步失败（readyState 已是 CLOSING/CLOSED）：处理器还没挂上，这里直接判定。
+    if (ws.readyState >= 2) {
+      this.fallBackToPolling();
+      return Promise.resolve();
+    }
+    this.socket = ws;
+    this.socketState = "connecting";
+    const ready = new Promise<void>((resolve) => {
       ws.onopen = () => {
         this.socketState = "open";
         resolve();
@@ -250,14 +260,19 @@ export class Client {
       ws.onerror = lost;
       ws.onclose = lost;
     });
-    return this.socketReady;
+    this.socketReady = ready;
+    return ready;
   }
 
+  /** 套接字丢失：清掉缓存（下一次 print() 会重连），并保证挂起任务有人轮询。 */
   private fallBackToPolling(): void {
-    // 清掉缓存，下一次 print() 会重新尝试连接；期间有挂起任务就轮询。
     this.socketState = "failed";
     this.socket = undefined;
     this.socketReady = undefined;
+    this.ensurePolling();
+  }
+
+  private ensurePolling(): void {
     if (this.closed || this.pollTimer || this.pending.size === 0) return;
     this.pollTimer = setInterval(() => {
       for (const id of [...this.pending.keys()]) void this.refresh(id);

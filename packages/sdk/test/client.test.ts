@@ -59,6 +59,8 @@ const okRoutes = {
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   static autoError = false;
+  static mode: "normal" | "throw" | "syncError" = "normal";
+  readyState = 0;
   url: string;
   onopen: ((e: unknown) => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
@@ -67,7 +69,14 @@ class FakeWebSocket {
   closed = false;
   constructor(url: string) {
     this.url = url;
+    if (FakeWebSocket.mode === "throw") throw new DOMException("mixed content", "SecurityError");
     FakeWebSocket.instances.push(this);
+    if (FakeWebSocket.mode === "syncError") {
+      this.readyState = 3;
+      this.onerror?.({});
+      this.onclose?.({});
+      return;
+    }
     setTimeout(() => {
       if (FakeWebSocket.autoError) {
         this.onerror?.({});
@@ -91,6 +100,7 @@ const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 beforeEach(() => {
   FakeWebSocket.instances = [];
   FakeWebSocket.autoError = false;
+  FakeWebSocket.mode = "normal";
   vi.stubGlobal("WebSocket", FakeWebSocket);
 });
 afterEach(() => {
@@ -442,4 +452,34 @@ describe("生命周期与失败处理", () => {
     FakeWebSocket.instances[0]!.push({ id: "j1", status: "done" });
     await expect(p).resolves.toMatchObject({ status: "done" });
   });
+
+  it.each(["throw", "syncError"] as const)(
+    "WebSocket 构造失败（%s）：首个 print 靠轮询结算，之后的 print 也能结算",
+    async (mode) => {
+      fakeTimers();
+      FakeWebSocket.mode = mode;
+      const f = stubFetch({
+        ...okRoutes,
+        "POST 127.0.0.1:17521/v1/jobs": [queuedJob("j1"), queuedJob("j2")],
+        "GET 127.0.0.1:17521/v1/jobs/j1": [
+          () => json({ id: "j1", status: "queued" }),
+          () => json({ id: "j1", status: "done" }),
+        ],
+        "GET 127.0.0.1:17521/v1/jobs/j2": [
+          () => json({ id: "j2", status: "queued" }),
+          () => json({ id: "j2", status: "done" }),
+        ],
+      });
+      const client = await connect();
+      const p1 = client.print(content);
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(p1).resolves.toMatchObject({ id: "j1", status: "done" });
+      expect(vi.getTimerCount()).toBe(0);
+      const p2 = client.print(content);
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(p2).resolves.toMatchObject({ id: "j2", status: "done" });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(f.count("GET 127.0.0.1:17521/v1/jobs/j2")).toBe(2);
+    },
+  );
 });
