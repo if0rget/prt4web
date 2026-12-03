@@ -25,6 +25,9 @@ pub const PORTS: [u16; 3] = [17521, 17522, 17523];
 /// 等待用户答复授权询问的默认时长。
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 用户拒绝某个来源后，该来源不再弹出询问的默认时长。
+pub const DENY_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// 把 HTML 渲染成 PDF（桌面端用内置浏览器实现）。
 #[async_trait]
 pub trait HtmlRenderer: Send + Sync {
@@ -48,6 +51,7 @@ pub struct AppState {
     pub(crate) tokens: Arc<TokenStore>,
     pub(crate) pending: Arc<PendingAuths>,
     pub(crate) auth_timeout: Duration,
+    pub(crate) deny_cooldown: Duration,
 }
 
 impl AppState {
@@ -57,12 +61,19 @@ impl AppState {
             tokens: Arc::default(),
             pending: Arc::default(),
             auth_timeout: AUTH_TIMEOUT,
+            deny_cooldown: DENY_COOLDOWN,
         }
     }
 
     /// 修改等待用户答复的时长（默认 60 秒）。
     pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
         self.auth_timeout = timeout;
+        self
+    }
+
+    /// 修改用户拒绝后的冷却时长（默认 30 秒）。冷却期内该来源的申请直接返回拒绝，不再询问。
+    pub fn with_deny_cooldown(mut self, cooldown: Duration) -> Self {
+        self.deny_cooldown = cooldown;
         self
     }
 }

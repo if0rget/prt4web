@@ -1,6 +1,6 @@
 //! 路由与接口处理。
 
-use crate::auth::{authorize, AuthOutcome};
+use crate::auth::{authorize, AuthOutcome, AuthorizeParams};
 use crate::security::{check_host, cors, require_token, HostPolicy, RequestOrigin};
 use crate::AppState;
 use axum::extract::State;
@@ -72,14 +72,14 @@ async fn auth_request(
     RequestOrigin(origin): RequestOrigin,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !state.deps.allowlist.contains(&origin) {
-        let outcome = authorize(
-            &origin,
-            state.deps.authorizer.clone(),
-            state.deps.allowlist.clone(),
-            state.pending.clone(),
-            state.auth_timeout,
-        )
-        .await;
+        let params = AuthorizeParams {
+            authorizer: state.deps.authorizer.clone(),
+            allowlist: state.deps.allowlist.clone(),
+            pending: state.pending.clone(),
+            timeout: state.auth_timeout,
+            deny_cooldown: state.deny_cooldown,
+        };
+        let outcome = authorize(&origin, params).await;
         match outcome {
             AuthOutcome::Approved => {}
             AuthOutcome::Denied => {
@@ -94,6 +94,13 @@ async fn auth_request(
                     StatusCode::REQUEST_TIMEOUT,
                     "timeout",
                     "等待用户确认超时，请重试",
+                ))
+            }
+            AuthOutcome::Busy => {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "busy",
+                    "等待确认的网站太多，请稍后再试",
                 ))
             }
             AuthOutcome::Failed => {

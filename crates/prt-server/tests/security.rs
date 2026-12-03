@@ -11,7 +11,7 @@ use prt_server::{
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -24,6 +24,9 @@ struct FakeAuthorizer {
     answer: bool,
     delay: Duration,
     calls: AtomicUsize,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    asked: Mutex<Vec<String>>,
 }
 
 impl FakeAuthorizer {
@@ -36,19 +39,35 @@ impl FakeAuthorizer {
             answer,
             delay,
             calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            asked: Mutex::new(Vec::new()),
         })
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// 同一时刻最多有几个 `ask` 在进行。
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl Authorizer for FakeAuthorizer {
-    async fn ask(&self, _origin: &str) -> bool {
+    async fn ask(&self, origin: &str) -> bool {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.asked.lock().unwrap().push(origin.to_string());
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
+        self.active.fetch_sub(1, Ordering::SeqCst);
         self.answer
     }
 }
@@ -332,9 +351,9 @@ async fn denial_is_403_and_not_persisted() {
 }
 
 #[tokio::test]
-async fn denied_origin_is_asked_again() {
+async fn denied_origin_is_asked_again_without_cooldown() {
     let f = fixture(FakeAuthorizer::new(false), &[]);
-    let app = router(f.deps);
+    let app = router_with_state(AppState::new(f.deps).with_deny_cooldown(Duration::ZERO));
     for expected_calls in 1..=2 {
         let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -363,7 +382,7 @@ async fn abandoned_request_does_not_block_origin() {
         FakeAuthorizer::delayed(false, Duration::from_millis(50)),
         &[],
     );
-    let app = router(f.deps);
+    let app = router_with_state(AppState::new(f.deps).with_deny_cooldown(Duration::ZERO));
     // 第一个请求方等不及就断开
     let first = tokio::time::timeout(
         Duration::from_millis(10),
@@ -592,4 +611,155 @@ async fn serve_fails_when_all_ports_busy() {
     let busy = occupied.local_addr().unwrap().port();
     let f = fixture(FakeAuthorizer::new(true), &[]);
     assert!(serve(f.deps, &[busy]).await.is_err());
+}
+
+fn origin(i: usize) -> String {
+    format!("https://o{i}.example")
+}
+
+#[tokio::test]
+async fn denied_origin_cools_down() {
+    let f = fixture(FakeAuthorizer::new(false), &[]);
+    let state = AppState::new(f.deps).with_deny_cooldown(Duration::from_millis(200));
+    let app = router_with_state(state);
+    let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.authorizer.calls(), 1);
+    // 冷却期内：直接拒绝，不再询问
+    let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json(resp).await["error"], "denied");
+    assert_eq!(f.authorizer.calls(), 1);
+    // 其他来源不受影响
+    let resp = send(&app, auth_request(Some(ORIGIN_B))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.authorizer.calls(), 2);
+    // 冷却结束后重新询问
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.authorizer.calls(), 3);
+}
+
+#[tokio::test]
+async fn default_cooldown_blocks_immediate_reprompt() {
+    let f = fixture(FakeAuthorizer::new(false), &[]);
+    let app = router(f.deps);
+    for _ in 0..3 {
+        let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(f.authorizer.calls(), 1);
+}
+
+#[tokio::test]
+async fn prompts_are_serialized_across_origins() {
+    let f = fixture(
+        FakeAuthorizer::delayed(true, Duration::from_millis(50)),
+        &[],
+    );
+    let app = router(f.deps);
+    let (ra, rb) = tokio::join!(
+        send(&app, auth_request(Some(ORIGIN_A))),
+        send(&app, auth_request(Some(ORIGIN_B)))
+    );
+    assert_eq!(ra.status(), StatusCode::OK);
+    assert_eq!(rb.status(), StatusCode::OK);
+    assert_eq!(f.authorizer.calls(), 2);
+    assert_eq!(f.authorizer.max_active(), 1);
+}
+
+#[tokio::test]
+async fn timeout_counts_only_while_prompt_is_shown() {
+    // 每次询问 80ms，时限 120ms；第二个来源排队约 80ms，总共超过 120ms 也不应超时
+    let f = fixture(
+        FakeAuthorizer::delayed(true, Duration::from_millis(80)),
+        &[],
+    );
+    let state = AppState::new(f.deps).with_auth_timeout(Duration::from_millis(120));
+    let app = router_with_state(state);
+    let (ra, rb) = tokio::join!(
+        send(&app, auth_request(Some(ORIGIN_A))),
+        send(&app, auth_request(Some(ORIGIN_B)))
+    );
+    assert_eq!(ra.status(), StatusCode::OK);
+    assert_eq!(rb.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn queue_of_origins_is_bounded() {
+    let f = fixture(
+        FakeAuthorizer::delayed(true, Duration::from_millis(100)),
+        &[],
+    );
+    let app = router(f.deps);
+    // 1 个在询问，5 个在排队
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            send(&app, auth_request(Some(&origin(i)))).await.status()
+        }));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(f.authorizer.calls(), 1);
+
+    // 第 7 个不同来源：立即 429，不询问
+    let resp = send(&app, auth_request(Some(&origin(6)))).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = json(resp).await;
+    assert_eq!(body["error"], "busy");
+    assert!(body["message"].as_str().is_some());
+
+    // 已在排队的来源再来一个请求：共用结果，不占新名额
+    let joined = send(&app, auth_request(Some(&origin(3)))).await;
+    assert_eq!(joined.status(), StatusCode::OK);
+
+    for handle in handles {
+        assert_eq!(handle.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(f.authorizer.calls(), 6);
+    assert_eq!(f.authorizer.max_active(), 1);
+    assert!(!f.authorizer.asked().contains(&origin(6)));
+}
+
+#[tokio::test]
+async fn dropped_queued_request_does_not_block_queue() {
+    let f = fixture(
+        FakeAuthorizer::delayed(true, Duration::from_millis(100)),
+        &[],
+    );
+    let app = router(f.deps);
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move { send(&app, auth_request(Some(ORIGIN_A))).await.status() })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // B 在排队时客户端断开
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        send(&app, auth_request(Some(ORIGIN_B))),
+    )
+    .await;
+    assert!(dropped.is_err());
+    // 下一个来源照常被询问
+    let resp = send(&app, auth_request(Some(&origin(1)))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    // B 已无人等待，不会再弹出询问
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(f.authorizer.asked(), vec![ORIGIN_A.to_string(), origin(1)]);
+
+    // 断开的排队来源不占名额：再塞满 1 + 5 仍然可以
+    let mut handles = Vec::new();
+    for i in 10..16 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            send(&app, auth_request(Some(&origin(i)))).await.status()
+        }));
+    }
+    for handle in handles {
+        assert_eq!(handle.await.unwrap(), StatusCode::OK);
+    }
 }
