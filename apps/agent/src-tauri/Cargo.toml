@@ -28,7 +28,11 @@ tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-autostart = "2.7.0"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
-tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["sync", "macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["time", "macros", "rt-multi-thread"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19.0"
+webkit2gtk = { version = "3.1.0", features = ["v2_40"] }

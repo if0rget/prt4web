@@ -3222,6 +3222,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
+ "gtk",
  "prt-core",
  "prt-print",
  "prt-server",
@@ -3232,6 +3233,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tokio",
+ "webkit2gtk",
 ]
 
 [[package]]

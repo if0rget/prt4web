@@ -1,7 +1,11 @@
 //! 尚未实现 HTML 渲染的平台。
 
 use prt_core::HtmlPage;
-use tauri::AppHandle;
+use tauri::{AppHandle, Builder, Wry};
+
+pub fn init(builder: Builder<Wry>) -> Builder<Wry> {
+    builder
+}
 
 pub async fn html_to_pdf(
     _app: &AppHandle,

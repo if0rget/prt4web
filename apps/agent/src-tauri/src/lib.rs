@@ -21,11 +21,12 @@ pub const SETTINGS_LABEL: &str = "settings";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // 必须最先注册：第二次启动时直接把设置窗口交给已在运行的实例。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_settings(app)
-        }))
+        }));
+    html2pdf::init(builder)
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
