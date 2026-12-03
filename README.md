@@ -48,6 +48,6 @@
 
 ## 许可
 
-计划采用 Apache-2.0 协议。
+[Apache-2.0](LICENSE)
 
 本项目与 Lodop 及其开发方没有关联。
