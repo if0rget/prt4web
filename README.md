@@ -2,7 +2,7 @@
 
 开源的 Web 打印方案：网页通过 JS SDK 调用本机常驻的打印服务，实现静默打印、精确套打、模板设计和小票标签打印。定位类似 Lodop / C-Lodop，支持 Windows、macOS 和 Linux。
 
-> **项目状态：开发中。** M1-a（Linux 链路：SDK、托盘 Agent、模板与 HTML 渲染成 PDF、CUPS 打印）已实现，可运行；Windows 与 macOS 的打印链路尚未实现。
+> **项目状态：开发中。** M1-a（Linux 链路：SDK、托盘 Agent、模板与 HTML 渲染成 PDF、CUPS 打印）已实现。目前验证到的程度：CI（Ubuntu）里用 cups-pdf 虚拟打印机走通了模板 PDF 交给 CUPS 出文件的后端链路，并在 `zh_CN.UTF-8` 下启动 Agent 把中文 HTML 渲染成 PDF；还没有在真实打印机上出过纸。Windows 与 macOS 的打印链路尚未实现。
 
 ## 为什么需要它
 
@@ -19,7 +19,7 @@
 网页 ── JS SDK ──HTTP/WebSocket──> 本地 Agent（托盘常驻）──> 打印机
 ```
 
-- **Agent**：基于 Tauri 2 的桌面程序，在本机提供打印服务。所有内容先渲染成 PDF，预览和打印用的是同一份文件。
+- **Agent**：基于 Tauri 2 的桌面程序，在本机提供打印服务。所有内容先渲染成 PDF：预览和打印走同一条渲染流程、用同样的内容生成 PDF（每次请求各渲染一次，不是同一个文件）。
 - **JS SDK**：TypeScript 编写，零依赖，在网页里调用。
 - **设计器**：Web Component 形式的可视化模板设计器，可嵌入任意页面。
 
@@ -43,7 +43,7 @@
 
 ## 本地开发
 
-目前在 Linux 上可完整运行。
+目前只有 Linux 链路。已验证的范围见上方“项目状态”：CI 覆盖 cups-pdf 虚拟打印机和 `zh_CN` 下的 HTML 渲染，真实打印机尚未验证。
 
 **系统依赖（Ubuntu / Debian）**
 
@@ -51,6 +51,8 @@
 # Tauri 2 / WebKitGTK 依赖
 sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
   libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev curl wget file
+# 中文字体（模板和 HTML 里的中文、以及测试都需要）
+sudo apt install fonts-noto-cjk
 # 打印：CUPS 与虚拟 PDF 打印机（用于验证真实出纸）
 sudo apt install cups cups-pdf
 ```
@@ -82,15 +84,27 @@ pnpm example   # 构建 SDK，并在 http://localhost:5500 提供仓库根目录
 **测试**
 
 ```bash
-cargo test --workspace            # Rust
+cargo test --workspace            # Rust（需要中文字体 fonts-noto-cjk）
 pnpm --filter @prt4web/sdk test   # SDK
+```
+
+需要真实环境的两项检查（CI 的 Ubuntu 任务里也会跑）：
+
+```bash
+# 真实 CUPS：需要 cupsd、cups-pdf，且 PDF 是默认打印机（sudo lpadmin -d PDF）
+cargo test -p prt-print -- --ignored --nocapture
+# 端到端：启动 Agent，用 /v1/preview 把中文 HTML 渲染成 PDF 并检查纸张尺寸
+pnpm --filter agent tauri build --debug --no-bundle && scripts/ci-e2e.sh
 ```
 
 ## 文档
 
 - [技术选型方案](docs/tech-selection.md)
 - [里程碑计划](docs/milestones.md)
-- [浏览器连通性验证](docs/findings/browser-connectivity.md)
+- [用 HTTPS 访问 prt4web](docs/https.md)
+- 验证结论（[docs/findings/](docs/findings/)）：
+  - [浏览器连通性验证](docs/findings/browser-connectivity.md)
+  - [Linux 上用 WebKitGTK 把 HTML 转成 PDF](docs/findings/html-to-pdf-linux.md)
 
 ## 许可
 

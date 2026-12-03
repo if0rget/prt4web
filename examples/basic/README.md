@@ -12,6 +12,8 @@
 
 ## 真实出纸验证（需要 CUPS）
 
+> 下面的步骤还没有在开发机上实际走过一遍。CI 只覆盖了后端部分：把模板渲染成 PDF、通过 `lpstat` / `lp` 交给 cups-pdf、在输出目录里拿到 PDF（见 `crates/prt-print/tests/cups_pdf.rs`）；没有经过示例页、SDK 和 Agent。
+
 没有打印机时，“打印机”下拉框为空，点“打印”会得到失败任务和中文错误提示。要验证真实出纸：
 
 ```bash

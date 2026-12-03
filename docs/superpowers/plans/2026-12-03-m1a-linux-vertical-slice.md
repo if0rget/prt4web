@@ -926,7 +926,7 @@ ls -l ~/.config/io.github.if0rget.prt4web/tls/
 
 | 验收项 | 本计划结束时 |
 |---|---|
-| 三平台各用真实打印机静默打印 | Linux 用 cups-pdf 虚拟打印机验证；真实打印机、Windows、macOS 未验证 |
-| 预览与出纸位置偏差不超过 1mm | 预览与打印是同一份 PDF；渲染位置有像素级测试；纸面实测未做 |
+| 三平台各用真实打印机静默打印 | Linux：CI 里用 cups-pdf 虚拟打印机验证了后端链路（模板渲染成 PDF → `lp` → cups-pdf 输出文件，检查页数和纸张尺寸），HTML 在 `zh_CN.UTF-8` 下经 Agent 渲染成 PDF；示例页 → SDK → Agent → cups-pdf 的完整走查没有做；真实打印机、Windows、macOS 未验证 |
+| 预览与出纸位置偏差不超过 1mm | 预览与打印走同一条渲染流程、用同样的内容生成 PDF；渲染位置有像素级测试；纸面实测未做 |
 | 未授权来源被拒绝 | 有自动化测试覆盖 |
 | 风险原型结论写入 docs | Linux HTML 转 PDF 有结论；浏览器连通性只有本机部分；Windows 出纸在 M1-b |

@@ -218,7 +218,8 @@ impl TlsHandle {
         self.port
     }
 
-    /// 停止接受新连接并释放端口；现有连接最多再等 2 秒，之后强制断开。
+    /// 停止接受新连接并释放端口，最多等 2 秒让服务任务退出。
+    /// 已经建立的 WSS 连接不受影响，直到客户端自己断开。
     pub async fn shutdown(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
