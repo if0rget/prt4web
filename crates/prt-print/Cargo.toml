@@ -9,4 +9,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 
 [dev-dependencies]
+pdfinfo = { path = "../../tools/pdfinfo" }
+prt-core = { path = "../prt-core" }
+prt-render = { path = "../prt-render" }
 serde_json = "1.0.154"

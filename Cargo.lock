@@ -3343,6 +3343,9 @@ dependencies = [
 name = "prt-print"
 version = "0.1.0"
 dependencies = [
+ "pdfinfo",
+ "prt-core",
+ "prt-render",
  "serde",
  "serde_json",
  "tempfile",

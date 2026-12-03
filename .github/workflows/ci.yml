@@ -71,6 +71,41 @@ jobs:
       - name: Cargo test
         run: cargo test --workspace
 
+      # 以下几步只在 Ubuntu 上跑：真实 CUPS（cups-pdf 虚拟打印机）和中文环境下的 HTML 渲染。
+      # 用 !cancelled()，前一步失败时后面几步照样跑，方便一次看到全部结果（任务仍记为失败）。
+      - name: Install CUPS and cups-pdf
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo apt-get install -y cups cups-pdf
+
+      - name: Start CUPS
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo systemctl start cups && systemctl is-active cups
+
+      - name: Make cups-pdf the default printer
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo lpadmin -d PDF && lpstat -e && lpstat -d && lpstat -p PDF -l
+
+      - name: CUPS integration test
+        if: matrix.name == 'linux' && !cancelled()
+        run: cargo test -p prt-print --test cups_pdf -- --ignored --nocapture
+
+      - name: Install Chinese locale, GTK translations and Xvfb
+        if: matrix.name == 'linux' && !cancelled()
+        run: sudo apt-get install -y language-pack-zh-hans language-pack-gnome-zh-hans xvfb gettext-base dbus-x11
+
+      - name: Build agent (debug)
+        if: matrix.name == 'linux' && !cancelled()
+        run: pnpm --filter agent tauri build --debug --no-bundle
+
+      - name: HTML end-to-end under zh_CN
+        if: matrix.name == 'linux' && !cancelled()
+        env:
+          LANG: zh_CN.UTF-8
+          LANGUAGE: zh_CN
+          LC_ALL: zh_CN.UTF-8
+          E2E_EXPECT_TRANSLATED: "1"
+        run: xvfb-run -a dbus-run-session -- scripts/ci-e2e.sh
+
       - name: Tauri build
         run: pnpm --filter agent tauri build --bundles ${{ matrix.bundles }}
 
