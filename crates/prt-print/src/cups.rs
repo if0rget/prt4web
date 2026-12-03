@@ -2,6 +2,12 @@
 
 use crate::{CommandRunner, PrintBackend, PrintError, PrintOptions, Printer};
 use std::io::{self, Write};
+use std::time::Duration;
+
+/// `lpstat` 的时限。
+pub const LPSTAT_TIMEOUT: Duration = Duration::from_secs(15);
+/// `lp` 的时限（要把整份 PDF 拷进队列）。
+pub const LP_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct CupsBackend {
     runner: Box<dyn CommandRunner>,
@@ -13,7 +19,7 @@ impl CupsBackend {
     }
 
     fn default_printer(&self) -> Option<String> {
-        let out = self.runner.run("lpstat", &["-d".to_string()]).ok()?;
+        let out = self.runner.run("lpstat", &["-d".to_string()], LPSTAT_TIMEOUT).ok()?;
         if out.status != 0 {
             return None;
         }
@@ -27,10 +33,10 @@ impl CupsBackend {
 
 impl PrintBackend for CupsBackend {
     fn list_printers(&self) -> Result<Vec<Printer>, PrintError> {
-        let out = match self.runner.run("lpstat", &["-e".to_string()]) {
+        let out = match self.runner.run("lpstat", &["-e".to_string()], LPSTAT_TIMEOUT) {
             Ok(o) => o,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(PrintError::Io(e.to_string())),
+            Err(e) => return Err(command_error(e)),
         };
         if out.status != 0 {
             return Err(PrintError::Spooler(out.stderr.trim().to_string()));
@@ -83,14 +89,23 @@ impl PrintBackend for CupsBackend {
             "--".to_string(),
             path,
         ];
-        let result = self.runner.run("lp", &args);
+        let result = self.runner.run("lp", &args, LP_TIMEOUT);
         drop(file); // lp 已把文件拷进队列，删除临时文件
-        let out = result.map_err(|e| PrintError::Io(e.to_string()))?;
+        let out = result.map_err(command_error)?;
         if out.status != 0 {
             return Err(PrintError::Spooler(out.stderr.trim().to_string()));
         }
         parse_request_id(&out.stdout)
             .ok_or_else(|| PrintError::Spooler(format!("无法识别 lp 的输出：{}", out.stdout.trim())))
+    }
+}
+
+/// 命令没能正常执行：超时算打印队列的问题，其他算读写失败。
+fn command_error(e: io::Error) -> PrintError {
+    if e.kind() == io::ErrorKind::TimedOut {
+        PrintError::Spooler(format!("打印队列命令超时：{e}"))
+    } else {
+        PrintError::Io(e.to_string())
     }
 }
 

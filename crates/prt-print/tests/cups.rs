@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-type Call = (String, Vec<String>);
+type Call = (String, Vec<String>, Duration);
 type Seen = Option<(bool, Vec<u8>)>;
 type Hook = Box<dyn Fn(&[String]) + Send + Sync>;
 
@@ -38,8 +39,8 @@ impl FakeRunner {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _)| p == program)
-            .map(|(_, a)| a.clone())
+            .filter(|(p, _, _)| p == program)
+            .map(|(_, a, _)| a.clone())
             .collect()
     }
     fn backend(&self) -> CupsBackend {
@@ -48,8 +49,8 @@ impl FakeRunner {
 }
 
 impl CommandRunner for FakeRunner {
-    fn run(&self, program: &str, args: &[String]) -> io::Result<Output> {
-        self.calls.lock().unwrap().push((program.into(), args.to_vec()));
+    fn run(&self, program: &str, args: &[String], timeout: Duration) -> io::Result<Output> {
+        self.calls.lock().unwrap().push((program.into(), args.to_vec(), timeout));
         if program == "lp" {
             if let Some(h) = self.on_lp.lock().unwrap().as_ref() {
                 h(args);
@@ -182,6 +183,33 @@ fn lp_failure_is_spooler_error() {
     let r = FakeRunner::default().lpstat("PDF\n", DEFAULT_PDF).reply("lp", fail);
     match r.backend().print_pdf(b"x", &opts(Some("PDF"), 1)).unwrap_err() {
         PrintError::Spooler(m) => assert!(m.contains("lp: Error - no such file")),
+        e => panic!("unexpected {e:?}"),
+    }
+}
+
+#[test]
+fn commands_run_with_timeouts() {
+    let r = FakeRunner::default().lpstat("PDF\n", DEFAULT_PDF).reply("lp", ok(LP_OK));
+    r.backend().print_pdf(b"x", &opts(Some("PDF"), 1)).unwrap();
+    let calls = r.calls.lock().unwrap().clone();
+    assert!(!calls.is_empty());
+    for (program, _, timeout) in calls {
+        let want = if program == "lp" { 60 } else { 15 };
+        assert_eq!(timeout, Duration::from_secs(want), "{program}");
+    }
+}
+
+#[test]
+fn timed_out_commands_are_spooler_errors() {
+    let timed_out = || Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+    let r = FakeRunner::default().reply("lpstat -e", timed_out()).reply("lpstat -d", ok(DEFAULT_PDF));
+    match r.backend().list_printers().unwrap_err() {
+        PrintError::Spooler(m) => assert!(m.contains("超时"), "{m}"),
+        e => panic!("unexpected {e:?}"),
+    }
+    let r = FakeRunner::default().lpstat("PDF\n", DEFAULT_PDF).reply("lp", timed_out());
+    match r.backend().print_pdf(b"x", &opts(Some("PDF"), 1)).unwrap_err() {
+        PrintError::Spooler(m) => assert!(m.contains("超时"), "{m}"),
         e => panic!("unexpected {e:?}"),
     }
 }

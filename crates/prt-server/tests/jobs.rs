@@ -1178,6 +1178,43 @@ async fn hung_print_fails_job_releases_slot_and_late_result_is_ignored() {
     assert_eq!(wait_finished(&app, &token, &id).await["status"], "done");
 }
 
+/// 列打印机时卡住，直到闸门打开。
+struct HangingPrinters(Arc<Gate>);
+
+impl PrintBackend for HangingPrinters {
+    fn list_printers(&self) -> Result<Vec<Printer>, PrintError> {
+        self.0.pass();
+        Ok(vec![])
+    }
+
+    fn print_pdf(&self, _pdf: &[u8], _opts: &PrintOptions) -> Result<String, PrintError> {
+        Ok("job-1".into())
+    }
+}
+
+#[tokio::test]
+async fn hung_printer_list_is_504() {
+    let gate = Gate::closed();
+    let _open = OpenOnDrop(gate.clone());
+    let f = fixture(Behavior::Succeed);
+    let mut deps = f.deps.clone();
+    deps.backend = Arc::new(HangingPrinters(gate.clone()));
+    let app = router_with_state(AppState::new(deps).with_print_timeout(SHORT));
+    let token = get_token(&app, ORIGIN_A).await;
+    let started = Instant::now();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(&app, request(Method::GET, "/v1/printers", ORIGIN_A, Some(&token), Body::empty())),
+    )
+    .await
+    .expect("列打印机没有在时限内返回");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"], "timeout");
+    assert!(!body["message"].as_str().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn hung_preview_is_504_and_later_previews_work() {
     let f = fixture(Behavior::Succeed);

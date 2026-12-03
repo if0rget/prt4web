@@ -44,7 +44,7 @@ pub const DENY_COOLDOWN: Duration = Duration::from_secs(30);
 /// 生成 PDF（模板或 HTML）的默认时限。
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 把 PDF 交给打印后端的默认时限。
+/// 调用打印后端（列打印机、把 PDF 交给打印队列）的默认时限。
 pub const PRINT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 同时生成预览的数量上限，更多的预览请求排队等待。
@@ -77,6 +77,8 @@ pub struct AppState {
     pub(crate) jobs: Arc<JobStore>,
     pub(crate) previews: Arc<Semaphore>,
     pub(crate) render_timeout: Duration,
+    /// 调用打印后端（列打印机、交给打印队列）的时限。
+    pub(crate) print_timeout: Duration,
 }
 
 impl AppState {
@@ -89,6 +91,7 @@ impl AppState {
         ));
         Self {
             render_timeout: RENDER_TIMEOUT,
+            print_timeout: PRINT_TIMEOUT,
             deps,
             jobs,
             previews: Arc::new(Semaphore::new(MAX_PREVIEWS)),
@@ -112,9 +115,10 @@ impl AppState {
         self
     }
 
-    /// 修改交给打印后端的时限（默认 120 秒）。超时的任务记为失败并立即归还执行名额。
-    /// 须在构建路由之前调用。
+    /// 修改调用打印后端的时限（默认 120 秒）。超时的任务记为失败并立即归还执行名额，
+    /// 列打印机超时返回 504。须在构建路由之前调用。
     pub fn with_print_timeout(mut self, timeout: Duration) -> Self {
+        self.print_timeout = timeout;
         self.jobs = Arc::new(self.jobs.with_print_timeout(timeout));
         self
     }

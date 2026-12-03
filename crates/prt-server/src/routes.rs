@@ -158,8 +158,20 @@ async fn auth_request(
 
 async fn printers(State(state): State<AppState>) -> Result<Json<Vec<Printer>>, ApiError> {
     let backend = state.deps.backend.clone();
-    let result = tokio::task::spawn_blocking(move || backend.list_printers())
+    let listing = tokio::task::spawn_blocking(move || backend.list_printers());
+    // 超时后放弃等待：卡住的阻塞线程无法取消，它稍后的结果被丢弃。
+    let result = tokio::time::timeout(state.print_timeout, listing)
         .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                format!(
+                    "读取打印机列表超时：打印后端 {} 秒内没有响应",
+                    state.print_timeout.as_secs_f32()
+                ),
+            )
+        })?
         .map_err(|_| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
