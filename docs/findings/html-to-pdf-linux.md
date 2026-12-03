@@ -40,7 +40,8 @@
 ## 遇到的问题和绕过办法
 
 1. **incognito 窗口从第二个起找不到 `prtdoc` 协议。** 最初给渲染窗口开了 `incognito(true)`，想让每个文档用独立的临时浏览数据。第一次渲染正常，之后都打印出 WebKit 的「The URL can't be shown」错误页。原因：tauri-runtime-wry 在 Linux 上按数据目录记录“已登记的自定义协议”，同一数据目录只登记一次；而 wry 给每个 incognito 窗口新建一个临时浏览上下文，于是从第二个窗口起新上下文里没有 `prtdoc`。
-   绕过：不用 incognito，所有渲染窗口共用一个专用数据目录（应用缓存目录下的 `render-webview`，每次启动后首次渲染前清空）；每份文档用自己的源 `prtdoc://<id>/`（id 为 128 位随机数），文档之间读不到彼此的 localStorage、Cookie 等（实测第二份文档读不到第一份写入的 localStorage）。
+   绕过：不用 incognito，所有渲染窗口共用一个专用数据目录（应用缓存目录下的 `render-webview`，每次启动后首次渲染前清空）；每份文档用自己的源 `prtdoc://<id>/`（id 为 128 位随机数），文档之间读不到彼此的 localStorage 等（实测第二份文档读不到第一份写入的 localStorage）。
+   但 http/https 子资源的 Cookie 是按目标网站保存的，与文档的源无关：共用数据目录时，渲染 A 加载的图片收到的 `Set-Cookie`，渲染 B 再请求同一网站时会带上（修复前实测：本机测试服务器在渲染 B 的样式表请求里收到了渲染 A 时设置的 `sid=SECRET123`）。因此渲染窗口的 Cookie 策略设为“从不接受”，并关闭持久凭据存储（libsecret）；修复后同样的测试里服务器收不到任何 Cookie。
    同时增加了 `load-failed` 处理：文档加载失败时直接报错，不会把错误页当成结果打印出来。
 2. **Tauri 会往所有网页注入 `__TAURI_INTERNALS__` 和 `ipc` 消息通道**，包括渲染窗口（实测最初 `typeof __TAURI_INTERNALS__` 为 `object`）。渲染窗口不在任何 capability 里，调用本来就会被拒绝；为了让文档完全接触不到，加载文档前清空该网页视图的注入脚本并注销 `ipc` 通道。之后 `typeof window.__TAURI__ + typeof window.__TAURI_INTERNALS__` 为 `undefinedundefined`，`window.webkit.messageHandlers.ipc` 也是 `undefined`，文档拿不到调用密钥。
 3. **页面脚本可能弹出界面。** 不可见窗口里的 `alert()`、`window.print()` 默认仍会弹出 GTK 对话框；通过 `script-dialog`、`print`、`permission-request`、`run-file-chooser` 信号全部吞掉或拒绝。这些拦截在加载文档之前装好（窗口先加载 `about:blank`）。
@@ -53,3 +54,21 @@
 - 文档响应带 CSP：脚本、样式、图片、字体只允许 http/https/data/blob 和内联；不允许 `file:`、`tauri:`、`ipc:` 等，禁止 iframe 和插件。实测 `file:` 的图片、iframe、XHR 和 `tauri://`、`ipc://` 请求均失败，PDF 里没有本机文件内容。
 - 顶层页面不能导航离开自己的文档（实测 `location.href = "file:///etc/hostname"` 被拦下，打印的仍是原文档）；新窗口被拒绝，下载被拒绝。
 - 临时 PDF 放在权限为 0700 的独立临时目录里，渲染结束（含超时、取消）后删除。
+- 渲染之间不共享 Cookie 和 HTTP 认证状态：不接受 Cookie，不使用、不保存系统里的密码；子资源要求 HTTP 认证（401）时直接取消，不弹登录框（实测：引用一张返回 `401` + `WWW-Authenticate: Basic` 的图片，0.6 秒内正常出 PDF，图片按加载失败处理，请求里没有带凭据）。
+
+## 遗留风险：代替网页读取内网和本机上的图片、样式表
+
+**是什么：** 渲染窗口会加载文档里写的任何 http/https 图片、样式表和字体，并把渲染结果（PDF）交回提交文档的网页。网页自己在浏览器里虽然也能显示这些图片，但读不到它们的像素（跨源限制）；通过 Agent 渲染后，网页拿到的 PDF 里就有这些内容。也就是说，Agent 替网页“看”了它本来看不到的东西。
+
+**谁能利用：** 只有用户已经点过“允许”的网站（来源）。没授权的网站连渲染接口都调用不了。PDF 只返回给提交它的那个来源。
+
+**能读到什么：** 从用户这台电脑能访问到、且**不需要登录**就能拿到的 http/https 图片和样式表的内容（以图像或排版结果的形式出现在 PDF 里），包括公司内网（例如 `http://10.x.x.x/…`、`http://intranet/…`）和本机服务（`http://127.0.0.1:端口/…`）。需要登录的资源拿不到：渲染窗口不带 Cookie、不用保存的密码，HTTP 认证会被取消。脚本发起的 `fetch` / XHR 仍受 CORS 限制，读不到跨源响应正文；iframe 被禁止。Agent 自己的本地接口需要令牌，也读不到。
+
+**以后可以怎么关掉（及代价）：**
+
+1. 禁止从内网和本机地址加载子资源（只允许公网 http/https）。WebKitGTK 的界面进程拦不了子资源请求，只能：
+   - 写一个 WebKit 网页进程扩展（web extension，`send-request` 信号里按地址拦截）：要额外编译、随程序分发一个 `.so`，且要处理 DNS 解析后才知道是内网地址的情况（DNS 重绑定）；
+   - 或给渲染窗口配一个本地代理（Tauri 支持 `proxy_url`），在代理里按解析后的地址拦截：要在 Agent 里实现一个 HTTP/HTTPS（CONNECT）代理。
+   代价：会挡住正当使用内网图片服务器的打印场景，需要提供“允许的内网地址”设置。
+2. 只允许 `data:` / `blob:` 内嵌资源（CSP 去掉 `http:` / `https:`）：实现最简单，但网页必须把图片、字体都内嵌进 HTML，和“打印文档引用外部图片、字体”的现有约定冲突。
+3. 维持现状：依赖“只有用户授权过的网站能用”这道门槛，并在授权窗口里说明授权意味着什么。

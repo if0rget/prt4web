@@ -13,8 +13,8 @@ use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Builder, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use webkit2gtk::{
-    FileChooserRequestExt, PermissionRequestExt, PrintOperationExt, SettingsExt,
-    UserContentManagerExt, WebViewExt,
+    AuthenticationRequestExt, CookieManagerExt, FileChooserRequestExt, PermissionRequestExt,
+    PrintOperationExt, SettingsExt, UserContentManagerExt, WebViewExt, WebsiteDataManagerExt,
 };
 
 /// 自定义协议名，文档地址是 `prtdoc://<id>/`（每份文档一个源，彼此读不到对方的存储）。
@@ -351,7 +351,7 @@ fn close_render_window(app: &AppHandle, label: &str) {
     }
 }
 
-/// 不让文档接触 Tauri 接口，也不让它弹出任何界面或申请任何权限。
+/// 不让文档接触 Tauri 接口，不让它弹出任何界面、申请任何权限或带上 Cookie、凭据。
 fn harden(view: &webkit2gtk::WebView) {
     // Tauri 给每个网页注入 `__TAURI_INTERNALS__`（含调用密钥）并登记 `ipc` 消息通道。
     // 渲染窗口不在任何 capability 里，调用本来就会被拒绝；这里把注入脚本和通道都撤掉，
@@ -372,6 +372,18 @@ fn harden(view: &webkit2gtk::WebView) {
         request.cancel();
         true
     });
+    // HTTP 认证（子资源返回 401）：直接取消，不弹登录框，也不用已保存的凭据。
+    view.connect_authenticate(|_, request| {
+        request.cancel();
+        true
+    });
+    // 渲染之间不共享 Cookie 和凭据：不接受 Cookie，不读写系统里保存的密码。
+    if let Some(data) = view.website_data_manager() {
+        data.set_persistent_credential_storage_enabled(false);
+        if let Some(cookies) = data.cookie_manager() {
+            cookies.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Never);
+        }
+    }
     if let Some(settings) = WebViewExt::settings(view) {
         settings.set_javascript_can_open_windows_automatically(false);
         settings.set_allow_file_access_from_file_urls(false);
@@ -448,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn each_document_has_its_own_origin() {
+    fn document_url_puts_the_id_in_the_host() {
         // 每份文档一个源：文档之间不能读到彼此的 localStorage、Cookie 等。
         assert_eq!(document_url("abc"), "prtdoc://abc/");
     }
