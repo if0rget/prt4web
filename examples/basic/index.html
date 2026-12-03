@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prt4web 基础示例</title>
+<style>
+  body { font: 14px/1.5 system-ui, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; margin: 0 auto; max-width: 960px; padding: 16px; color: #222; }
+  h1 { font-size: 20px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .bar { padding: 8px 12px; border-radius: 6px; background: #eef; margin-bottom: 12px; }
+  .bar.ok { background: #e6f6e6; }
+  .bar.err { background: #fde8e8; }
+  .task { border: 1px solid #ccc; border-radius: 6px; padding: 12px; margin-bottom: 16px; }
+  button { padding: 4px 14px; margin-right: 8px; }
+  iframe { width: 100%; height: 420px; border: 1px solid #ccc; margin-top: 8px; background: #f6f6f6; }
+  .status { margin: 8px 0 0; font-family: ui-monospace, monospace; white-space: pre-wrap; min-height: 1.5em; }
+</style>
+</head>
+<body>
+<h1>prt4web 基础示例</h1>
+<div id="conn" class="bar">正在连接本机打印 Agent……</div>
+<p>打印机：<select id="printer" disabled><option>（未连接）</option></select></p>
+
+<div class="task">
+  <h2>任务一：模板（100×150 mm）</h2>
+  <button id="prev-tpl" disabled>预览</button><button id="print-tpl" disabled>打印</button>
+  <div id="st-tpl" class="status"></div>
+  <iframe id="fr-tpl" title="模板预览"></iframe>
+</div>
+
+<div class="task">
+  <h2>任务二：HTML（A4，含表格）</h2>
+  <button id="prev-html" disabled>预览</button><button id="print-html" disabled>打印</button>
+  <div id="st-html" class="status"></div>
+  <iframe id="fr-html" title="HTML 预览"></iframe>
+</div>
+
+<script src="../../packages/sdk/dist/index.global.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var client = null;
+  var frameUrls = {};
+
+  var template = {
+    version: 1,
+    page: { width: 100, height: 150 },
+    items: [
+      { type: "rect", x: 3, y: 3, width: 94, height: 144, strokeWidth: 0.5 },
+      { type: "text", x: 8, y: 8, width: 84, height: 10, text: "发货单 · 你好，世界", fontSize: 16, bold: true, align: "center" },
+      { type: "text", x: 8, y: 22, width: 84, height: 12, text: "收件人：张三\n地址：北京市海淀区中关村大街 1 号", fontSize: 10 },
+      { type: "image", x: 8, y: 40, width: 24, height: 24, src: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAeUlEQVR42rWVSxKAIAxDcxNv5Dm5JbpRGBwg1EeHFaQp9BOUHzvOFFivu3JlYZaWaImrcdR3K8By76h3sMRSiHyuHkwOyAHIh47DyAw7vaycRDjpk5nUaRHkl3ncFvuJmKcxyWbKzzQkMyLM0DIywggbJrW8+P/8ji65qws9A0vyDwAAAABJRU5ErkJggg==" },
+      { type: "barcode", format: "qrcode", x: 50, y: 40, width: 30, height: 30, value: "https://github.com/if0rget/prt4web" },
+      { type: "barcode", format: "code128", x: 10, y: 85, width: 80, height: 22, value: "PRT4WEB-0001" },
+      { type: "line", x1: 8, y1: 115, x2: 92, y2: 115 },
+      { type: "text", x: 8, y: 120, width: 84, height: 8, text: "谢谢惠顾", fontSize: 12, align: "center" }
+    ]
+  };
+
+  var html = "<h2 style=\"font-family:sans-serif\">月度报表</h2>" +
+    "<table style=\"border-collapse:collapse;width:100%;font-family:sans-serif\">" +
+    "<tr><th style=\"border:1px solid #000;padding:4px\">品名</th><th style=\"border:1px solid #000;padding:4px\">数量</th><th style=\"border:1px solid #000;padding:4px\">金额</th></tr>" +
+    "<tr><td style=\"border:1px solid #000;padding:4px\">苹果</td><td style=\"border:1px solid #000;padding:4px\">10</td><td style=\"border:1px solid #000;padding:4px\">¥ 52.00</td></tr>" +
+    "<tr><td style=\"border:1px solid #000;padding:4px\">香蕉</td><td style=\"border:1px solid #000;padding:4px\">5</td><td style=\"border:1px solid #000;padding:4px\">¥ 18.50</td></tr>" +
+    "</table>";
+
+  var tasks = {
+    tpl: function () { return { kind: "template", template: template }; },
+    html: function () { return { kind: "html", html: html, page: { width: 210, height: 297, marginMm: 10 } }; }
+  };
+
+  function setBar(cls, text) { $("conn").className = "bar " + cls; $("conn").innerHTML = text; }
+  function msg(e) { return e && e.message ? e.message : String(e); }
+  function setBusy(busy) {
+    ["prev-tpl", "print-tpl", "prev-html", "print-html"].forEach(function (id) { $(id).disabled = busy || !client; });
+  }
+
+  async function preview(key) {
+    var st = $("st-" + key);
+    st.textContent = "正在生成预览……";
+    setBusy(true);
+    try {
+      var blob = await client.preview(tasks[key]());
+      if (frameUrls[key]) URL.revokeObjectURL(frameUrls[key]);
+      frameUrls[key] = URL.createObjectURL(blob);
+      $("fr-" + key).src = frameUrls[key];
+      st.textContent = "预览已生成（" + blob.size + " 字节）";
+    } catch (e) {
+      st.textContent = "预览失败：" + msg(e);
+    } finally { setBusy(false); }
+  }
+
+  async function print(key) {
+    var st = $("st-" + key);
+    var lines = [];
+    var off = client.on("job", function (job) {
+      lines.push(job.status + (job.error ? "（" + job.error + "）" : ""));
+      st.textContent = "任务状态：" + lines.join(" → ");
+    });
+    st.textContent = "正在提交……";
+    setBusy(true);
+    try {
+      var opts = $("printer").value ? { printer: $("printer").value } : {};
+      var job = await client.print(tasks[key](), opts);
+      st.textContent += "\n打印完成（任务 " + job.id + "）";
+    } catch (e) {
+      if (!(e instanceof prt4web.PrintFailedError)) st.textContent += "\n打印失败：" + msg(e);
+    } finally { off(); setBusy(false); }
+  }
+
+  async function init() {
+    try {
+      client = await prt4web.connect();
+    } catch (e) {
+      if (e instanceof prt4web.AgentNotFoundError) {
+        setBar("err", "没有检测到本机打印 Agent。请先<a href=\"https://github.com/if0rget/prt4web/releases\" target=\"_blank\" rel=\"noopener\">下载并启动 prt4web Agent</a>，然后刷新本页。");
+      } else if (e instanceof prt4web.AuthorizationDeniedError) {
+        setBar("err", "授权被拒绝或超时。请刷新本页并在 Agent 弹出的窗口中点击“允许”。");
+      } else {
+        setBar("err", "连接失败：" + msg(e));
+      }
+      return;
+    }
+    setBar("ok", "已连接 Agent，版本 " + client.version);
+    try {
+      var printers = await client.getPrinters();
+      var sel = $("printer");
+      sel.innerHTML = "";
+      if (printers.length === 0) {
+        sel.innerHTML = "<option value=\"\">（没有可用的打印机）</option>";
+      }
+      printers.forEach(function (p) {
+        var o = document.createElement("option");
+        o.value = p.name;
+        o.textContent = p.name + (p.isDefault ? "（默认）" : "");
+        if (p.isDefault) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.disabled = printers.length === 0;
+    } catch (e) {
+      setBar("err", "已连接，但获取打印机列表失败：" + msg(e));
+    }
+    setBusy(false);
+  }
+
+  $("prev-tpl").onclick = function () { preview("tpl"); };
+  $("print-tpl").onclick = function () { print("tpl"); };
+  $("prev-html").onclick = function () { preview("html"); };
+  $("print-html").onclick = function () { print("html"); };
+  init();
+})();
+</script>
+</body>
+</html>
