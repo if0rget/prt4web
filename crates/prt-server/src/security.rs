@@ -32,7 +32,9 @@ impl HostPolicy {
         }
     }
 
-    /// 额外允许一个主机名（例如 HTTPS 证书上的域名）。
+    /// 额外允许一个主机名（例如 HTTPS 证书上的域名）。`*.example.com` 匹配恰好多一级的
+    /// `a.example.com`，不匹配 `example.com` 和 `a.b.example.com`。比较不区分大小写；
+    /// 末尾带点的写法（`print.test.`）不视为同一主机名。
     pub fn with_hostname(mut self, hostname: &str) -> Self {
         self.hostnames.push(hostname.to_ascii_lowercase());
         self
@@ -53,7 +55,20 @@ impl HostPolicy {
             return false;
         }
         let name = name.to_ascii_lowercase();
-        self.hostnames.contains(&name)
+        self.hostnames
+            .iter()
+            .any(|allowed| hostname_matches(allowed, &name))
+    }
+}
+
+/// `pattern` 已是小写；`*.` 开头时通配恰好一级非空标签。
+fn hostname_matches(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => name
+            .strip_suffix(suffix)
+            .and_then(|head| head.strip_suffix('.'))
+            .is_some_and(|label| !label.is_empty() && !label.contains('.')),
+        None => pattern == name,
     }
 }
 

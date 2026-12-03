@@ -4,17 +4,24 @@
 //! 授权后签发只存在内存中的令牌，受保护的接口凭令牌访问。
 //!
 //! 业务接口：预览（`/v1/preview`）、打印任务（`/v1/jobs`）和任务状态推送（`/v1/ws`）。
+//!
+//! 导入了证书时，另外用同一份状态提供 HTTPS / WSS（见 [`tls`]）。
 
 pub mod allowlist;
 pub mod auth;
 pub mod jobs;
 pub mod routes;
 pub mod security;
+pub mod tls;
 pub mod ws;
 
 pub use allowlist::Allowlist;
 pub use auth::Authorizer;
 pub use security::{AuthorizedOrigin, HostPolicy};
+pub use tls::{
+    inspect_identity, serve_tls, CertInfo, ServeTlsError, TlsError, TlsHandle, TlsIdentity,
+    TLS_PORTS,
+};
 
 use async_trait::async_trait;
 use auth::{PendingAuths, TokenStore};
@@ -134,16 +141,26 @@ pub fn router_with_hosts(state: AppState, hosts: HostPolicy) -> axum::Router {
     routes::build(state, hosts)
 }
 
-/// 依次尝试 ports，绑定到 127.0.0.1，返回实际端口。
+/// 用新的状态依次尝试 ports，绑定到 127.0.0.1，返回实际端口。
 pub async fn serve(
     deps: ServerDeps,
+    ports: &[u16],
+) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
+    serve_with_state(AppState::new(deps), ports).await
+}
+
+/// 用给定状态依次尝试 ports，绑定到 127.0.0.1，返回实际端口（端口 0 时为系统分配的端口）。
+/// Host 只接受 `127.0.0.1` / `localhost` 加实际端口。
+pub async fn serve_with_state(
+    state: AppState,
     ports: &[u16],
 ) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
     let mut last_err = None;
     for &port in ports {
         match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
             Ok(listener) => {
-                let app = router_with_hosts(AppState::new(deps), HostPolicy::loopback(Some(port)));
+                let port = listener.local_addr()?.port();
+                let app = router_with_hosts(state, HostPolicy::loopback(Some(port)));
                 let handle = tokio::spawn(async move {
                     if let Err(e) = axum::serve(listener, app).await {
                         eprintln!("本地服务异常退出：{e}");
