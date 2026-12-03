@@ -24,7 +24,7 @@ sudo apt install cups printer-driver-cups-pdf   # 旧版本里包名是 cups-pdf
 
 1. 打印机列表里应出现 `PDF`（cups-pdf 虚拟打印机）。
 2. 选中 `PDF`，点模板任务的“打印”，状态应依次显示 `rendering → printing → done`。
-3. `~/PDF/` 下出现新的 PDF 文件，用下面的命令检查页面尺寸，期望输出 `pages=1 size_mm=100.0x150.0`：
+3. `~/PDF/` 下出现新的 PDF 文件，用下面的命令检查：应为 1 页、约 100×150 mm。cups-pdf 会用 Ghostscript 重新生成 PDF，不一定精确到 0.1 mm；CI 的集成测试断言的是与 100×150 mm 相差不超过 1 mm，并已通过（CI 日志里打印了实测尺寸）：
 
 ```bash
 cargo run -q -p pdfinfo -- ~/PDF/<文件名>.pdf
