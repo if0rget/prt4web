@@ -6,6 +6,7 @@ use prt_print::{PrintBackend, PrintOptions};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// 同时执行（生成 PDF + 交给后端）的任务数上限。
@@ -86,16 +87,45 @@ pub struct JobStore {
     events: broadcast::Sender<JobEvent>,
     backend: Arc<dyn PrintBackend>,
     html: Arc<dyn HtmlRenderer>,
+    render_timeout: Duration,
+    print_timeout: Duration,
 }
 
 impl JobStore {
-    pub fn new(backend: Arc<dyn PrintBackend>, html: Arc<dyn HtmlRenderer>) -> Self {
+    pub fn new(
+        backend: Arc<dyn PrintBackend>,
+        html: Arc<dyn HtmlRenderer>,
+        render_timeout: Duration,
+        print_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Mutex::default(),
             events: broadcast::channel(EVENT_CAPACITY).0,
             backend,
             html,
+            render_timeout,
+            print_timeout,
         }
+    }
+
+    /// 同样依赖、新的生成 PDF 时限的空任务表。
+    pub(crate) fn with_render_timeout(&self, timeout: Duration) -> Self {
+        Self::new(
+            self.backend.clone(),
+            self.html.clone(),
+            timeout,
+            self.print_timeout,
+        )
+    }
+
+    /// 同样依赖、新的打印时限的空任务表。
+    pub(crate) fn with_print_timeout(&self, timeout: Duration) -> Self {
+        Self::new(
+            self.backend.clone(),
+            self.html.clone(),
+            self.render_timeout,
+            timeout,
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -184,9 +214,9 @@ impl JobStore {
         let Queued { id, work } = queued;
         self.set(&id, JobStatus::Rendering, None);
         let (page_width_mm, page_height_mm) = page_size_mm(&work.content);
-        let pdf = match render(work.content, self.html.clone()).await {
+        let pdf = match render(work.content, self.html.clone(), self.render_timeout).await {
             Ok(pdf) => pdf,
-            Err(e) => return self.set(&id, JobStatus::Failed, Some(e)),
+            Err(e) => return self.set(&id, JobStatus::Failed, Some(e.to_string())),
         };
         self.set(&id, JobStatus::Printing, None);
         let opts = PrintOptions {
@@ -196,11 +226,20 @@ impl JobStore {
             page_height_mm,
         };
         let backend = self.backend.clone();
-        let result = tokio::task::spawn_blocking(move || backend.print_pdf(&pdf, &opts)).await;
-        match result {
-            Ok(Ok(_)) => self.set(&id, JobStatus::Done, None),
-            Ok(Err(e)) => self.set(&id, JobStatus::Failed, Some(e.to_string())),
-            Err(_) => self.set(&id, JobStatus::Failed, Some("打印时发生内部错误".into())),
+        let printing = tokio::task::spawn_blocking(move || backend.print_pdf(&pdf, &opts));
+        // 超时后放弃等待：卡住的阻塞线程无法取消，它稍后的结果被丢弃，名额立即归还。
+        match tokio::time::timeout(self.print_timeout, printing).await {
+            Ok(Ok(Ok(_))) => self.set(&id, JobStatus::Done, None),
+            Ok(Ok(Err(e))) => self.set(&id, JobStatus::Failed, Some(e.to_string())),
+            Ok(Err(_)) => self.set(&id, JobStatus::Failed, Some("打印时发生内部错误".into())),
+            Err(_) => self.set(
+                &id,
+                JobStatus::Failed,
+                Some(format!(
+                    "打印超时：打印后端 {} 秒内没有响应",
+                    self.print_timeout.as_secs_f32()
+                )),
+            ),
         }
     }
 
@@ -255,19 +294,63 @@ pub fn page_size_mm(content: &Content) -> (f32, f32) {
     }
 }
 
-/// 生成 PDF：模板在阻塞线程里渲染，HTML 交给 [`HtmlRenderer`]。错误信息是给用户看的中文。
-pub async fn render(content: Content, html: Arc<dyn HtmlRenderer>) -> Result<Vec<u8>, String> {
-    match content {
-        Content::Template { template } => {
-            match tokio::task::spawn_blocking(move || prt_render::render_pdf(&template)).await {
-                Ok(Ok(pdf)) => Ok(pdf),
-                Ok(Err(e)) => Err(format!("生成 PDF 失败：{e}")),
-                Err(_) => Err("生成 PDF 时发生内部错误".into()),
+/// 生成 PDF 失败的原因。`Display` 是给用户看的中文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderFailure {
+    /// 渲染器报告的错误。
+    Failed(String),
+    /// 渲染过程 panic，不向外透露细节。
+    Panicked,
+    /// 超过时限。
+    TimedOut(Duration),
+}
+
+impl std::fmt::Display for RenderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenderFailure::Failed(m) => write!(f, "生成 PDF 失败：{m}"),
+            RenderFailure::Panicked => write!(f, "生成 PDF 时发生内部错误"),
+            RenderFailure::TimedOut(t) => {
+                write!(f, "生成 PDF 超时：{} 秒内没有完成", t.as_secs_f32())
             }
         }
-        Content::Html { html: source, page } => html
-            .html_to_pdf(&source, &page)
-            .await
-            .map_err(|e| format!("HTML 转 PDF 失败：{e}")),
+    }
+}
+
+/// 离开作用域时撤销任务（例如预览请求的客户端断开）。
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 生成 PDF：模板在阻塞线程里渲染，HTML 交给 [`HtmlRenderer`]（放在单独的任务里，panic 不会波及调用方）。
+/// 超过 `timeout` 时放弃等待；HTML 渲染任务会被撤销，阻塞线程里的模板渲染无法撤销，其结果被丢弃。
+pub async fn render(
+    content: Content,
+    html: Arc<dyn HtmlRenderer>,
+    timeout: Duration,
+) -> Result<Vec<u8>, RenderFailure> {
+    let result = match content {
+        Content::Template { template } => {
+            let task = tokio::task::spawn_blocking(move || {
+                prt_render::render_pdf(&template).map_err(|e| e.to_string())
+            });
+            tokio::time::timeout(timeout, task).await
+        }
+        Content::Html { html: source, page } => {
+            let mut task = AbortOnDrop(tokio::spawn(async move {
+                html.html_to_pdf(&source, &page).await
+            }));
+            tokio::time::timeout(timeout, &mut task.0).await
+        }
+    };
+    match result {
+        Ok(Ok(Ok(pdf))) => Ok(pdf),
+        Ok(Ok(Err(e))) => Err(RenderFailure::Failed(e)),
+        Ok(Err(_)) => Err(RenderFailure::Panicked),
+        Err(_) => Err(RenderFailure::TimedOut(timeout)),
     }
 }

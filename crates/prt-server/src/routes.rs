@@ -1,7 +1,7 @@
 //! 路由与接口处理。
 
 use crate::auth::{authorize, AuthOutcome, AuthorizeParams};
-use crate::jobs::{self, Job, PrintWork};
+use crate::jobs::{self, Job, PrintWork, RenderFailure};
 use crate::security::{
     check_host, cors, require_token, AuthorizedOrigin, HostPolicy, RequestOrigin,
 };
@@ -263,9 +263,18 @@ async fn preview(
             "生成预览时发生内部错误",
         )
     })?;
-    let pdf = jobs::render(content, state.deps.html.clone())
+    let pdf = jobs::render(content, state.deps.html.clone(), state.render_timeout)
         .await
-        .map_err(|m| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", m))?;
+        .map_err(|e| match e {
+            RenderFailure::TimedOut(_) => {
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", e.to_string())
+            }
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "render_failed",
+                e.to_string(),
+            ),
+        })?;
     Ok(([(header::CONTENT_TYPE, "application/pdf")], pdf).into_response())
 }
 

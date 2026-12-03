@@ -34,6 +34,12 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
 /// 用户拒绝某个来源后，该来源不再弹出询问的默认时长。
 pub const DENY_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// 生成 PDF（模板或 HTML）的默认时限。
+pub const RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 把 PDF 交给打印后端的默认时限。
+pub const PRINT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// 同时生成预览的数量上限，更多的预览请求排队等待。
 pub const MAX_PREVIEWS: usize = 2;
 
@@ -63,12 +69,19 @@ pub struct AppState {
     pub(crate) deny_cooldown: Duration,
     pub(crate) jobs: Arc<JobStore>,
     pub(crate) previews: Arc<Semaphore>,
+    pub(crate) render_timeout: Duration,
 }
 
 impl AppState {
     pub fn new(deps: ServerDeps) -> Self {
-        let jobs = Arc::new(JobStore::new(deps.backend.clone(), deps.html.clone()));
+        let jobs = Arc::new(JobStore::new(
+            deps.backend.clone(),
+            deps.html.clone(),
+            RENDER_TIMEOUT,
+            PRINT_TIMEOUT,
+        ));
         Self {
+            render_timeout: RENDER_TIMEOUT,
             deps,
             jobs,
             previews: Arc::new(Semaphore::new(MAX_PREVIEWS)),
@@ -82,6 +95,20 @@ impl AppState {
     /// 修改等待用户答复的时长（默认 60 秒）。
     pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
         self.auth_timeout = timeout;
+        self
+    }
+
+    /// 修改生成 PDF 的时限（默认 60 秒），对预览和打印任务都生效。须在构建路由之前调用。
+    pub fn with_render_timeout(mut self, timeout: Duration) -> Self {
+        self.render_timeout = timeout;
+        self.jobs = Arc::new(self.jobs.with_render_timeout(timeout));
+        self
+    }
+
+    /// 修改交给打印后端的时限（默认 120 秒）。超时的任务记为失败并立即归还执行名额。
+    /// 须在构建路由之前调用。
+    pub fn with_print_timeout(mut self, timeout: Duration) -> Self {
+        self.jobs = Arc::new(self.jobs.with_print_timeout(timeout));
         self
     }
 

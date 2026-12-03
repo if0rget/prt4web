@@ -17,6 +17,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
+/// 客户端发来的单条消息（及单帧）的字节上限。
+const MAX_CLIENT_MESSAGE: usize = 4096;
+
 #[derive(Deserialize)]
 pub(crate) struct WsQuery {
     token: Option<String>,
@@ -45,7 +48,11 @@ pub(crate) async fn handler(
     };
     // 握手前就订阅，握手完成前发生的状态变化也不会漏掉。
     let events = state.jobs.subscribe();
-    upgrade.on_upgrade(move |socket| push(socket, state, token, origin, events))
+    // 客户端不需要发送大消息，限制大小，免得一个连接占用大量内存。
+    upgrade
+        .max_message_size(MAX_CLIENT_MESSAGE)
+        .max_frame_size(MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| push(socket, state, token, origin, events))
 }
 
 /// 把本来源的状态变化推给客户端。每收到一条消息（状态变化或客户端消息）都复查令牌，失效时关闭连接。

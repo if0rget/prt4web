@@ -5,7 +5,9 @@ use axum::Router;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use prt_print::{PrintBackend, PrintError, PrintOptions, Printer};
-use prt_server::{router, serve, Allowlist, Authorizer, HtmlRenderer, ServerDeps};
+use prt_server::{
+    router, router_with_state, serve, Allowlist, AppState, Authorizer, HtmlRenderer, ServerDeps,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -139,6 +141,11 @@ impl PrintBackend for FakeBackend {
     }
 }
 
+/// 让假渲染器永不返回的 HTML。
+const HANG: &str = "hang";
+/// 让假渲染器 panic 的 HTML。
+const PANIC: &str = "panic";
+
 struct FakeHtml {
     fail: bool,
     delay: Duration,
@@ -159,11 +166,12 @@ impl FakeHtml {
 
 #[async_trait]
 impl HtmlRenderer for FakeHtml {
-    async fn html_to_pdf(
-        &self,
-        _html: &str,
-        _page: &prt_core::HtmlPage,
-    ) -> Result<Vec<u8>, String> {
+    async fn html_to_pdf(&self, html: &str, _page: &prt_core::HtmlPage) -> Result<Vec<u8>, String> {
+        match html {
+            HANG => std::future::pending::<()>().await,
+            PANIC => panic!("渲染器崩溃"),
+            _ => {}
+        }
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
@@ -222,6 +230,38 @@ fn template(width: f32, height: f32, orientation: &str) -> Value {
             ]
         }
     })
+}
+
+fn html_with(source: &str) -> Value {
+    json!({
+        "kind": "html",
+        "html": source,
+        "page": { "width": 100, "height": 150 }
+    })
+}
+
+/// 在作用域内静音 panic 输出，离开时（包括断言失败展开）恢复原来的 hook。
+/// 假后端、假渲染器故意 panic 时的消息。
+const FAKE_PANICS: [&str; 2] = ["后端崩溃", "渲染器崩溃"];
+
+/// 只吞掉假实现故意触发的 panic 输出，其他 panic 照常交给原来的 hook。
+/// 全进程只装一次，不需要恢复（`set_hook` 不能在正在 panic 的线程里调用，
+/// 所以在 Drop 里恢复 hook 会在断言失败时让测试进程直接中止）。
+fn silence_fake_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            if !message.is_some_and(|m| FAKE_PANICS.contains(&m)) {
+                previous(info);
+            }
+        }));
+    });
 }
 
 fn html_content() -> Value {
@@ -612,14 +652,12 @@ async fn backend_panic_marks_job_failed() {
     let f = fixture(Behavior::Panic);
     let app = router(f.deps);
     let token = get_token(&app, ORIGIN_A).await;
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    silence_fake_panics();
     let id = submit_ok(&app, &token, html_content(), json!({})).await;
     let job = wait_finished(&app, &token, &id).await;
     // 之后的任务照常执行（并发名额已归还）
     let id2 = submit_ok(&app, &token, html_content(), json!({})).await;
     let job2 = wait_finished(&app, &token, &id2).await;
-    std::panic::set_hook(previous);
     assert_eq!(job["status"], "failed");
     let error = job["error"].as_str().unwrap();
     assert!(!error.is_empty());
@@ -1010,5 +1048,167 @@ async fn ws_closes_after_origin_revoked() {
     // 任意一条状态消息都会让服务端复查 A 的令牌，然后关闭连接
     http_submit(port, ORIGIN_B, &token_b).await;
     assert_eq!(ws_next(&mut ws_a).await, None);
+    handle.abort();
+}
+
+// ---- 超时与 panic ----
+
+const SHORT: Duration = Duration::from_millis(200);
+
+fn timed_router(f: &Fixture) -> Router {
+    router_with_state(
+        AppState::new(f.deps.clone())
+            .with_render_timeout(SHORT)
+            .with_print_timeout(SHORT),
+    )
+}
+
+#[tokio::test]
+async fn hung_html_render_fails_job_and_queue_moves_on() {
+    let f = fixture(Behavior::Succeed);
+    let app = timed_router(&f);
+    let token = get_token(&app, ORIGIN_A).await;
+    // 两个卡住的任务占满两个执行名额
+    let hung1 = submit_ok(&app, &token, html_with(HANG), json!({})).await;
+    let hung2 = submit_ok(&app, &token, html_with(HANG), json!({})).await;
+    let next = submit_ok(&app, &token, html_content(), json!({})).await;
+    for id in [&hung1, &hung2] {
+        let job = wait_finished(&app, &token, id).await;
+        assert_eq!(job["status"], "failed");
+        assert!(job["error"].as_str().unwrap().contains("超时"), "{job}");
+    }
+    assert_eq!(wait_finished(&app, &token, &next).await["status"], "done");
+}
+
+#[tokio::test]
+async fn hung_print_fails_job_releases_slot_and_late_result_is_ignored() {
+    let gate = Gate::closed();
+    let f = fixture_with(
+        FakeBackend::gated(gate.clone()),
+        FakeHtml::new(false, Duration::ZERO),
+    );
+    let _open = OpenOnDrop(gate.clone());
+    let app = timed_router(&f);
+    let token = get_token(&app, ORIGIN_A).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(submit_ok(&app, &token, html_content(), json!({})).await);
+    }
+    // 第 3 个只有在前两个超时、归还名额后才会开始，然后自己也超时
+    for id in &ids {
+        let job = wait_finished(&app, &token, id).await;
+        assert_eq!(job["status"], "failed");
+        assert!(job["error"].as_str().unwrap().contains("超时"), "{job}");
+    }
+    // 被放弃的打印线程迟迟返回成功，不得改动已结束的任务
+    gate.open();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.backend.calls().len() < 3 {
+        assert!(Instant::now() < deadline, "被放弃的打印调用没有返回");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for id in &ids {
+        assert_eq!(job_status(&app, &token, id).await["status"], "failed");
+    }
+    let id = submit_ok(&app, &token, html_content(), json!({})).await;
+    assert_eq!(wait_finished(&app, &token, &id).await["status"], "done");
+}
+
+#[tokio::test]
+async fn hung_preview_is_504_and_later_previews_work() {
+    let f = fixture(Behavior::Succeed);
+    let app = timed_router(&f);
+    let token = get_token(&app, ORIGIN_A).await;
+    let hang = json!({ "content": html_with(HANG) });
+    // 两个卡住的预览占满两个名额，超时后都要归还
+    let both = async {
+        tokio::join!(
+            post(&app, "/v1/preview", ORIGIN_A, &token, &hang),
+            post(&app, "/v1/preview", ORIGIN_A, &token, &hang),
+        )
+    };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("预览没有在时限内返回");
+    for resp in [a, b] {
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = json_body(resp).await;
+        assert_eq!(body["error"], "timeout");
+        assert!(!body["message"].as_str().unwrap().is_empty());
+    }
+    let resp = post(
+        &app,
+        "/v1/preview",
+        ORIGIN_A,
+        &token,
+        &json!({ "content": html_content() }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(bytes(resp).await, b"%PDF-fake");
+}
+
+#[tokio::test]
+async fn preview_renderer_panic_is_500() {
+    let f = fixture(Behavior::Succeed);
+    let app = router(f.deps);
+    let token = get_token(&app, ORIGIN_A).await;
+    silence_fake_panics();
+    let resp = post(
+        &app,
+        "/v1/preview",
+        ORIGIN_A,
+        &token,
+        &json!({ "content": html_with(PANIC) }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_body(resp).await;
+    assert_eq!(body["error"], "render_failed");
+    let message = body["message"].as_str().unwrap();
+    assert!(!message.is_empty());
+    assert!(
+        !message.contains("渲染器崩溃"),
+        "不应泄露 panic 内容：{message}"
+    );
+    // 名额已归还
+    let resp = post(
+        &app,
+        "/v1/preview",
+        ORIGIN_A,
+        &token,
+        &json!({ "content": html_content() }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn html_renderer_panic_fails_job() {
+    let f = fixture(Behavior::Succeed);
+    let app = router(f.deps);
+    let token = get_token(&app, ORIGIN_A).await;
+    silence_fake_panics();
+    let id = submit_ok(&app, &token, html_with(PANIC), json!({})).await;
+    let job = wait_finished(&app, &token, &id).await;
+    assert_eq!(job["status"], "failed");
+    assert!(
+        !job["error"].as_str().unwrap().contains("渲染器崩溃"),
+        "{job}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_ws_message_closes_connection() {
+    let f = fixture(Behavior::Succeed);
+    let (port, handle) = serve(f.deps, &[free_port()]).await.unwrap();
+    let token = http_token(port, ORIGIN_A).await;
+    let mut ws = ws_connect(port, ORIGIN_A, &token).await.unwrap();
+    use futures_util::SinkExt;
+    ws.send(Message::Text("x".repeat(10_000).into()))
+        .await
+        .unwrap();
+    assert_eq!(ws_next(&mut ws).await, None);
     handle.abort();
 }
