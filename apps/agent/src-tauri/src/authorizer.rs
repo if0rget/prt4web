@@ -298,13 +298,17 @@ mod tests {
 
     #[tokio::test]
     async fn window_created_restarts_min_age() {
-        let pending = PendingAuthorizations::with_min_allow_age(Duration::from_millis(40));
+        // 计时用真实时钟。紧接着 mark_window_created 的那次“允许”必须落在最短等待时间之内，
+        // 所以这个时间要远大于两次相邻调用之间可能的停顿（CI 机器繁忙时可达几十上百毫秒）。
+        let min_age = Duration::from_secs(2);
+        let pending = PendingAuthorizations::with_min_allow_age(min_age);
         let (id, _rx) = pending.create("http://a.example");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 从登记时刻算已经超过最短等待时间。
+        tokio::time::sleep(min_age + Duration::from_millis(100)).await;
         // 窗口建好的时刻才开始计时。
         pending.mark_window_created(&id);
         assert!(!pending.resolve(&id, true));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(min_age + Duration::from_millis(100)).await;
         assert!(pending.resolve(&id, true));
     }
 

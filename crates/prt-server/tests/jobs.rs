@@ -378,9 +378,13 @@ async fn job_status(app: &Router, token: &str, id: &str) -> Value {
     json_body(resp).await
 }
 
-/// 轮询直到任务满足条件（最多 5 秒），返回最后一次的任务。
+/// 等待某个状态出现的最长时间。只用来防止测试挂住，状态出现就立即返回，
+/// 所以给得很宽：CI 机器繁忙时（例如首次初始化 Skia 字体）几秒的停顿并不罕见。
+const WAIT: Duration = Duration::from_secs(30);
+
+/// 轮询直到任务满足条件（最多 [`WAIT`]），返回最后一次的任务。
 async fn wait_job(app: &Router, token: &str, id: &str, pred: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         let job = job_status(app, token, id).await;
         if pred(&job) {
@@ -466,7 +470,9 @@ async fn preview_requires_token() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
+// 只走 HTML 预览（异步的假渲染器，没有阻塞线程和真实 I/O），可以暂停时钟：
+// 时间只在所有任务都等待时推进，6 个请求一定都先排上队，同时渲染的个数不受机器快慢影响。
+#[tokio::test(start_paused = true)]
 async fn previews_render_at_most_two_at_a_time() {
     let f = fixture_with(
         FakeBackend::new(Behavior::Succeed),
@@ -861,7 +867,7 @@ async fn statuses(app: &Router, token: &str, ids: &[String]) -> Vec<String> {
 }
 
 async fn expect_statuses(app: &Router, token: &str, ids: &[String], expected: [&str; 5]) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         let now = statuses(app, token, ids).await;
         if now == expected {
@@ -905,7 +911,7 @@ async fn jobs_run_two_at_a_time_in_fifo_order() {
 
     // 放行一个：先进入打印的那个（1 或 2）完成，第 3 个开始
     gate.release(1);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         let now = statuses(&app, &token, &ids).await;
         if now[2] == "printing" {
@@ -922,7 +928,7 @@ async fn jobs_run_two_at_a_time_in_fifo_order() {
     }
 
     gate.release(1);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     loop {
         let now = statuses(&app, &token, &ids).await;
         if now[3] == "printing" {
@@ -1028,10 +1034,10 @@ async fn ws_connect(
         .map(|(ws, _)| ws)
 }
 
-/// 下一条文本消息（5 秒超时）；连接关闭时返回 None。
+/// 下一条文本消息（最多等 [`WAIT`]）；连接关闭时返回 None。
 async fn ws_next(ws: &mut Ws) -> Option<Value> {
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(WAIT, ws.next())
             .await
             .expect("等待 WebSocket 消息超时");
         match msg {
@@ -1042,18 +1048,10 @@ async fn ws_next(ws: &mut Ws) -> Option<Value> {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[tokio::test]
 async fn ws_pushes_status_changes_in_order() {
     let f = fixture(Behavior::Succeed);
-    let (port, handle) = serve(f.deps, &[free_port()]).await.unwrap();
+    let (port, handle) = serve(f.deps, &[0]).await.unwrap();
     let token_a = http_token(port, ORIGIN_A).await;
     let token_b = http_token(port, ORIGIN_B).await;
     let mut ws_a = ws_connect(port, ORIGIN_A, &token_a).await.unwrap();
@@ -1080,7 +1078,7 @@ async fn ws_pushes_status_changes_in_order() {
 #[tokio::test]
 async fn ws_rejects_bad_token() {
     let f = fixture(Behavior::Succeed);
-    let (port, handle) = serve(f.deps, &[free_port()]).await.unwrap();
+    let (port, handle) = serve(f.deps, &[0]).await.unwrap();
     let token_a = http_token(port, ORIGIN_A).await;
     for (origin, token) in [
         (ORIGIN_A, "bogus"),
@@ -1102,7 +1100,7 @@ async fn ws_rejects_bad_token() {
 async fn ws_closes_after_origin_revoked() {
     let f = fixture(Behavior::Succeed);
     let allowlist = f.allowlist.clone();
-    let (port, handle) = serve(f.deps, &[free_port()]).await.unwrap();
+    let (port, handle) = serve(f.deps, &[0]).await.unwrap();
     let token_a = http_token(port, ORIGIN_A).await;
     let token_b = http_token(port, ORIGIN_B).await;
     let mut ws_a = ws_connect(port, ORIGIN_A, &token_a).await.unwrap();
@@ -1116,20 +1114,26 @@ async fn ws_closes_after_origin_revoked() {
 
 // ---- 超时与 panic ----
 
-const SHORT: Duration = Duration::from_millis(200);
+// 用真实时钟的超时测试里，要超时的一方永远不返回（HANG、关闭的闸门），不必等很久；
+// 不该超时的一方（同一个任务表里随后的正常任务，要经过阻塞线程）却必须在时限内完成，
+// 所以时限要留出足够余量，不能因为 CI 机器一时繁忙就误判为超时。
+// 每个测试只缩短自己要测的那一个时限，另一个保持默认值。
+const SHORT: Duration = Duration::from_secs(2);
 
-fn timed_router(f: &Fixture) -> Router {
-    router_with_state(
-        AppState::new(f.deps.clone())
-            .with_render_timeout(SHORT)
-            .with_print_timeout(SHORT),
-    )
+/// 生成 PDF 的时限缩短为 [`SHORT`]，打印时限保持默认。
+fn render_timed_router(f: &Fixture) -> Router {
+    router_with_state(AppState::new(f.deps.clone()).with_render_timeout(SHORT))
+}
+
+/// 打印的时限缩短为 [`SHORT`]，生成 PDF 的时限保持默认。
+fn print_timed_router(f: &Fixture) -> Router {
+    router_with_state(AppState::new(f.deps.clone()).with_print_timeout(SHORT))
 }
 
 #[tokio::test]
 async fn hung_html_render_fails_job_and_queue_moves_on() {
     let f = fixture(Behavior::Succeed);
-    let app = timed_router(&f);
+    let app = render_timed_router(&f);
     let token = get_token(&app, ORIGIN_A).await;
     // 两个卡住的任务占满两个执行名额
     let hung1 = submit_ok(&app, &token, html_with(HANG), json!({})).await;
@@ -1151,7 +1155,7 @@ async fn hung_print_fails_job_releases_slot_and_late_result_is_ignored() {
         FakeHtml::new(false, Duration::ZERO),
     );
     let _open = OpenOnDrop(gate.clone());
-    let app = timed_router(&f);
+    let app = print_timed_router(&f);
     let token = get_token(&app, ORIGIN_A).await;
     let mut ids = Vec::new();
     for _ in 0..3 {
@@ -1165,7 +1169,7 @@ async fn hung_print_fails_job_releases_slot_and_late_result_is_ignored() {
     }
     // 被放弃的打印线程迟迟返回成功，不得改动已结束的任务
     gate.open();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     while f.backend.calls().len() < 3 {
         assert!(Instant::now() < deadline, "被放弃的打印调用没有返回");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1203,22 +1207,25 @@ async fn hung_printer_list_is_504() {
     let token = get_token(&app, ORIGIN_A).await;
     let started = Instant::now();
     let resp = tokio::time::timeout(
-        Duration::from_secs(5),
+        WAIT,
         send(&app, request(Method::GET, "/v1/printers", ORIGIN_A, Some(&token), Body::empty())),
     )
     .await
     .expect("列打印机没有在时限内返回");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 是打印时限到了才返回，而不是别的原因提前返回
+    assert!(started.elapsed() >= SHORT, "{:?}", started.elapsed());
     assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
     let body = json_body(resp).await;
     assert_eq!(body["error"], "timeout");
     assert!(!body["message"].as_str().unwrap().is_empty());
 }
 
-#[tokio::test]
+// 只走 HTML 预览（异步的假渲染器，没有阻塞线程和真实 I/O），暂停时钟：
+// 卡住的预览在时限处超时，随后的正常预览一定在时限内完成，与机器快慢无关。
+#[tokio::test(start_paused = true)]
 async fn hung_preview_is_504_and_later_previews_work() {
     let f = fixture(Behavior::Succeed);
-    let app = timed_router(&f);
+    let app = render_timed_router(&f);
     let token = get_token(&app, ORIGIN_A).await;
     let hang = json!({ "content": html_with(HANG) });
     // 两个卡住的预览占满两个名额，超时后都要归还
@@ -1228,7 +1235,7 @@ async fn hung_preview_is_504_and_later_previews_work() {
             post(&app, "/v1/preview", ORIGIN_A, &token, &hang),
         )
     };
-    let (a, b) = tokio::time::timeout(Duration::from_secs(5), both)
+    let (a, b) = tokio::time::timeout(WAIT, both)
         .await
         .expect("预览没有在时限内返回");
     for resp in [a, b] {
@@ -1302,7 +1309,7 @@ async fn html_renderer_panic_fails_job() {
 #[tokio::test]
 async fn oversized_ws_message_closes_connection() {
     let f = fixture(Behavior::Succeed);
-    let (port, handle) = serve(f.deps, &[free_port()]).await.unwrap();
+    let (port, handle) = serve(f.deps, &[0]).await.unwrap();
     let token = http_token(port, ORIGIN_A).await;
     let mut ws = ws_connect(port, ORIGIN_A, &token).await.unwrap();
     use futures_util::SinkExt;

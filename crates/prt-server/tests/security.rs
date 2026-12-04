@@ -361,7 +361,10 @@ async fn denied_origin_is_asked_again_without_cooldown() {
     }
 }
 
-#[tokio::test]
+// 下面几个测试比较询问耗时与时限、排队先后，用暂停的 tokio 时钟：时间只在所有任务都等待时才推进，
+// 结果不受机器快慢影响。这些测试只走授权接口，没有真实 I/O 和阻塞线程，暂停时钟是可靠的。
+
+#[tokio::test(start_paused = true)]
 async fn authorization_timeout_is_408() {
     let f = fixture(FakeAuthorizer::delayed(true, Duration::from_secs(5)), &[]);
     let state = AppState::new(f.deps).with_auth_timeout(Duration::from_millis(50));
@@ -376,7 +379,7 @@ async fn authorization_timeout_is_408() {
     assert_eq!(f.authorizer.calls(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn abandoned_request_does_not_block_origin() {
     let f = fixture(
         FakeAuthorizer::delayed(false, Duration::from_millis(50)),
@@ -405,7 +408,7 @@ async fn known_origin_skips_prompt() {
     assert_eq!(f.authorizer.calls(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_requests_prompt_once() {
     let f = fixture(
         FakeAuthorizer::delayed(true, Duration::from_millis(100)),
@@ -578,13 +581,12 @@ async fn allowlist_lists_sorted_and_persists_removal() {
 async fn serve_falls_back_to_next_port() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy = occupied.local_addr().unwrap().port();
-    let free = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
     let f = fixture(FakeAuthorizer::new(true), &[]);
-    let (port, handle) = serve(f.deps, &[busy, free]).await.unwrap();
-    assert_eq!(port, free);
+    // 第二个候选用 0（系统分配）：先探测一个空闲端口再交给 serve 的话，
+    // 中间可能被并行运行的其他测试占走。
+    let (port, handle) = serve(f.deps, &[busy, 0]).await.unwrap();
+    assert_ne!(port, busy);
+    assert_ne!(port, 0);
 
     // 真实连接一次 ping，Host 必须带实际端口
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -617,10 +619,13 @@ fn origin(i: usize) -> String {
     format!("https://o{i}.example")
 }
 
+// 冷却按真实时钟（std::time::Instant）计算，不能暂停。冷却期内的断言用远长于测试用时的冷却，
+// 冷却结束的断言用很短的冷却并确实等它过去，两边都不依赖机器快慢。
+
 #[tokio::test]
 async fn denied_origin_cools_down() {
     let f = fixture(FakeAuthorizer::new(false), &[]);
-    let state = AppState::new(f.deps).with_deny_cooldown(Duration::from_millis(200));
+    let state = AppState::new(f.deps).with_deny_cooldown(Duration::from_secs(3600));
     let app = router_with_state(state);
     let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -634,11 +639,24 @@ async fn denied_origin_cools_down() {
     let resp = send(&app, auth_request(Some(ORIGIN_B))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(f.authorizer.calls(), 2);
-    // 冷却结束后重新询问
-    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+#[tokio::test]
+async fn denied_origin_is_asked_again_after_cooldown() {
+    let cooldown = Duration::from_millis(100);
+    let f = fixture(FakeAuthorizer::new(false), &[]);
+    let app = router_with_state(AppState::new(f.deps).with_deny_cooldown(cooldown));
     let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(f.authorizer.calls(), 3);
+    // 冷却在应答之前开始，从这里算起等满冷却时长就一定已经结束。
+    let answered = std::time::Instant::now();
+    assert_eq!(f.authorizer.calls(), 1);
+    while answered.elapsed() <= cooldown {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resp = send(&app, auth_request(Some(ORIGIN_A))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.authorizer.calls(), 2);
 }
 
 #[tokio::test]
@@ -652,7 +670,7 @@ async fn default_cooldown_blocks_immediate_reprompt() {
     assert_eq!(f.authorizer.calls(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn prompts_are_serialized_across_origins() {
     let f = fixture(
         FakeAuthorizer::delayed(true, Duration::from_millis(50)),
@@ -669,7 +687,7 @@ async fn prompts_are_serialized_across_origins() {
     assert_eq!(f.authorizer.max_active(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timeout_counts_only_while_prompt_is_shown() {
     // 每次询问 80ms，时限 120ms；第二个来源排队约 80ms，总共超过 120ms 也不应超时
     let f = fixture(
@@ -686,7 +704,7 @@ async fn timeout_counts_only_while_prompt_is_shown() {
     assert_eq!(rb.status(), StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queue_of_origins_is_bounded() {
     let f = fixture(
         FakeAuthorizer::delayed(true, Duration::from_millis(100)),
@@ -724,7 +742,7 @@ async fn queue_of_origins_is_bounded() {
     assert!(!f.authorizer.asked().contains(&origin(6)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropped_queued_request_does_not_block_queue() {
     let f = fixture(
         FakeAuthorizer::delayed(true, Duration::from_millis(100)),
