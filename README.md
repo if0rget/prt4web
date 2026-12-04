@@ -102,6 +102,7 @@ pnpm --filter agent tauri build --debug --no-bundle && scripts/ci-e2e.sh
 
 - [技术选型方案](docs/tech-selection.md)
 - [里程碑计划](docs/milestones.md)
+- [待办事项](docs/backlog.md)
 - [用 HTTPS 访问 prt4web](docs/https.md)
 - 验证结论（[docs/findings/](docs/findings/)）：
   - [浏览器连通性验证](docs/findings/browser-connectivity.md)
