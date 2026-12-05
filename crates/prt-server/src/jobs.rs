@@ -2,7 +2,7 @@
 
 use crate::HtmlRenderer;
 use prt_core::{Content, Orientation};
-use prt_print::{PrintBackend, PrintOptions};
+use prt_print::{CancelFlag, PrintBackend, PrintOptions};
 use prt_render::RenderError;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -42,6 +42,9 @@ pub struct Job {
     pub status: JobStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 任务完成了，但有需要用户知道的情况（例如打印机没有用请求的纸张）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// 一次状态变化，带任务所属的来源，供 WebSocket 按来源过滤。
@@ -160,6 +163,7 @@ impl JobStore {
                 id: id.clone(),
                 status: JobStatus::Queued,
                 error: None,
+                warning: None,
             };
             inner.jobs.insert(
                 id.clone(),
@@ -227,25 +231,41 @@ impl JobStore {
             page_height_mm,
         };
         let backend = self.backend.clone();
-        let printing = tokio::task::spawn_blocking(move || backend.print_pdf(&pdf, &opts));
-        // 超时后放弃等待：卡住的阻塞线程无法取消，它稍后的结果被丢弃，名额立即归还。
+        let cancel = CancelFlag::new();
+        let flag = cancel.clone();
+        let printing = tokio::task::spawn_blocking(move || backend.submit(&pdf, &opts, &flag));
+        // 超时即撤销：任务标成失败的同时设置撤销标志，后端在下一个检查点停下（Windows：下一页开始前或结束文档前，
+        // 未完成的文档被 AbortDoc 丢弃）。卡在系统调用里的阻塞线程仍要等它自己返回，结果被丢弃，名额立即归还。
+        // CUPS 后端不检查撤销（`lp` 一次交出整份文件，有自己的时限）。
         match tokio::time::timeout(self.print_timeout, printing).await {
-            Ok(Ok(Ok(_))) => self.set(&id, JobStatus::Done, None),
+            Ok(Ok(Ok(submitted))) => {
+                if let Some(w) = &submitted.warning {
+                    eprintln!("打印任务 {id}（队列任务号 {}）：{w}", submitted.job_id);
+                }
+                self.update(&id, JobStatus::Done, None, submitted.warning)
+            }
             Ok(Ok(Err(e))) => self.set(&id, JobStatus::Failed, Some(e.to_string())),
             Ok(Err(_)) => self.set(&id, JobStatus::Failed, Some("打印时发生内部错误".into())),
-            Err(_) => self.set(
-                &id,
-                JobStatus::Failed,
-                Some(format!(
-                    "打印超时：打印后端 {} 秒内没有响应",
-                    self.print_timeout.as_secs_f32()
-                )),
-            ),
+            Err(_) => {
+                cancel.cancel();
+                self.set(
+                    &id,
+                    JobStatus::Failed,
+                    Some(format!(
+                        "打印超时：打印后端 {} 秒内没有完成，已撤销（已经交给系统打印队列的部分无法收回）",
+                        self.print_timeout.as_secs_f32()
+                    )),
+                )
+            }
         }
     }
 
     /// 更新状态并广播。已结束的任务不再改动。
     fn set(&self, id: &str, status: JobStatus, error: Option<String>) {
+        self.update(id, status, error, None)
+    }
+
+    fn update(&self, id: &str, status: JobStatus, error: Option<String>, warning: Option<String>) {
         let event = {
             let mut inner = self.lock();
             let Some(entry) = inner.jobs.get_mut(id) else {
@@ -256,6 +276,7 @@ impl JobStore {
             }
             entry.job.status = status;
             entry.job.error = error;
+            entry.job.warning = warning;
             JobEvent {
                 origin: entry.origin.clone(),
                 job: entry.job.clone(),

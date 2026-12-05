@@ -66,6 +66,8 @@ fn template(json: &str) -> Vec<u8> {
 struct Printed {
     _dir: tempfile::TempDir,
     bytes: Vec<u8>,
+    /// 后端给出的提示（纸张与请求不同时有）。
+    warning: Option<String>,
 }
 
 /// 打印到临时目录里的文件，并等到输出写完。
@@ -73,10 +75,10 @@ fn print(pdf: &[u8], opts: &PrintOptions) -> Printed {
     assert_eq!(opts.printer.as_deref(), Some(PRINTER), "测试只允许打到 {PRINTER}");
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.pdf");
-    let job = WindowsBackend::new().print_pdf_to_file(pdf, opts, &out).expect("打印失败");
-    println!("任务号：{job}");
-    let bytes = wait_for_output(&out, &job);
-    Printed { _dir: dir, bytes }
+    let submitted = WindowsBackend::new().print_pdf_to_file(pdf, opts, &out).expect("打印失败");
+    println!("任务号：{}；提示：{:?}", submitted.job_id, submitted.warning);
+    let bytes = wait_for_output(&out, &submitted.job_id);
+    Printed { _dir: dir, bytes, warning: submitted.warning }
 }
 
 /// 后台打印服务在 `EndDoc` 之后才异步写文件：最多等 30 秒，直到文件非空、大小稳定且能解析成 PDF。
@@ -264,6 +266,7 @@ fn a4_template_prints_one_page_at_a4() {
     println!("输出页：{sizes:?}；{}", pdfinfo::inspect_bytes(&out.bytes).unwrap());
     assert_eq!(sizes.len(), 1);
     assert_size_mm(sizes[0], (210.0, 297.0));
+    assert_eq!(out.warning, None, "A4 用的就是请求的纸张，不应有提示");
 }
 
 fn print_fonts(label: &str, doc: &lopdf::Document, page_id: lopdf::ObjectId) -> usize {
@@ -409,6 +412,7 @@ fn landscape_a4_prints_landscape() {
     assert!(sizes[0].0 > sizes[0].1, "横向输出应宽大于高：{sizes:?}");
     assert_size_mm(sizes[0], (297.0, 210.0));
     assert_bbox(black_bbox_mm(&out.bytes, 0), (20.0, 30.0, 40.0, 10.0));
+    assert_eq!(out.warning, None, "横向 A4 用的就是请求的纸张，不应有提示");
 }
 
 #[test]
@@ -433,6 +437,13 @@ fn custom_size_is_not_scaled() {
     assert_eq!(sizes.len(), 1);
     assert_size_mm(sizes[0], choice.paper_mm);
     assert_bbox(black_bbox_mm(&out.bytes, 0), (10.0, 10.0, 20.0, 20.0));
+    // Microsoft Print to PDF 不接受自定义纸张，退回 A4：这件事必须报告出来，不能悄悄地“成功”。
+    assert!(!choice.custom_size_accepted, "这台虚拟打印机预期不接受 100x150mm");
+    assert_size_mm(choice.paper_mm, (210.0, 297.0));
+    let warning = out.warning.as_deref().expect("纸张与请求不同，应有提示");
+    assert!(warning.contains("100.0×150.0 mm"), "{warning}");
+    assert!(warning.contains("210.0×297.0 mm"), "{warning}");
+    assert!(warning.contains("1:1"), "{warning}");
 }
 
 #[test]

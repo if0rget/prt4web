@@ -8,6 +8,13 @@
 //! 4. 创建 DC，`StartDocW`，逐页 `StartPage` → `FPDF_RenderPage` → `EndPage`，最后 `EndDoc`。
 //!    任何一步失败都 `AbortDoc`（见 `gdi::Document`），队列里不留半份文档。
 //!
+//! 撤销：[`PrintBackend::submit`] 的 [`CancelFlag`] 在开始文档前、每页（含重复的每一份）开始前和 `EndDoc` 前检查，
+//! 已撤销就返回 [`PrintError::Cancelled`]，未完成的文档被 `AbortDoc` 丢弃。任务表在打印超时时设置它。
+//! 卡在某个系统调用（如 `EndDoc`、驱动、保存对话框）里时要等调用返回才会走到下一个检查点；`EndDoc` 已经成功的文档不能收回。
+//!
+//! 纸张：创建 DC 后读出设备实际用的纸张（`PHYSICALWIDTH/HEIGHT`），与请求相差超过 0.5 mm 时
+//! 在 [`Submitted::warning`] 里带回“请求的、实际用的、内容按 1:1 打印”，任务表把它放进任务结果。
+//!
 //! 页面按 1:1 物理尺寸从纸张物理左上角画起，任何情况下都不缩放（见 [`crate::placement`]）。
 //!
 //! PDFium 锁只在画每一页时持有（每页重新打开一次文档）：`StartPage` / `EndPage` / `EndDoc`
@@ -25,8 +32,8 @@ pub(crate) mod gdi;
 pub mod pdfium;
 pub mod spooler;
 
-use crate::placement::{page_rect, DeviceRect};
-use crate::{PrintBackend, PrintError, PrintOptions, Printer};
+use crate::placement::{page_rect, paper_mismatch, px_to_mm, DeviceRect};
+use crate::{CancelFlag, PrintBackend, PrintError, PrintOptions, Printer, Submitted};
 use std::path::Path;
 
 /// 打印队列里显示的文档名。
@@ -41,16 +48,17 @@ impl WindowsBackend {
 
     /// 同 [`PrintBackend::print_pdf`]，但让驱动把结果写到 `output`（`DOCINFOW.lpszOutput`，必须是绝对路径），
     /// 供测试让 `Microsoft Print to PDF` 不弹对话框直接写文件。文件由后台打印服务在返回之后异步写出。
+    /// 返回值同 [`PrintBackend::submit`]（含纸张提示）。
     pub fn print_pdf_to_file(
         &self,
         pdf: &[u8],
         opts: &PrintOptions,
         output: &Path,
-    ) -> Result<String, PrintError> {
+    ) -> Result<Submitted, PrintError> {
         if !output.is_absolute() {
             return Err(PrintError::Io(format!("输出文件必须是绝对路径：{}", output.display())));
         }
-        print_job(pdf, opts, Some(output), &NoHooks)
+        print_job(pdf, opts, Some(output), &CancelFlag::new(), &NoHooks)
     }
 }
 
@@ -66,7 +74,11 @@ impl PrintBackend for WindowsBackend {
     }
 
     fn print_pdf(&self, pdf: &[u8], opts: &PrintOptions) -> Result<String, PrintError> {
-        print_job(pdf, opts, None, &NoHooks)
+        print_job(pdf, opts, None, &CancelFlag::new(), &NoHooks).map(|s| s.job_id)
+    }
+
+    fn submit(&self, pdf: &[u8], opts: &PrintOptions, cancel: &CancelFlag) -> Result<Submitted, PrintError> {
+        print_job(pdf, opts, None, cancel, &NoHooks)
     }
 }
 
@@ -96,8 +108,9 @@ fn print_job(
     pdf: &[u8],
     opts: &PrintOptions,
     output: Option<&Path>,
+    cancel: &CancelFlag,
     hooks: &impl JobHooks,
-) -> Result<String, PrintError> {
+) -> Result<Submitted, PrintError> {
     let printer = spooler::resolve(opts.printer.as_deref())?;
 
     let lib = pdfium::shared()?;
@@ -118,19 +131,37 @@ fn print_job(
     let dc = gdi::PrinterDc::create(&printer, &devmode)?;
     let geometry = dc.geometry()?;
     let rects: Vec<DeviceRect> = sizes.iter().map(|&s| page_rect(s, geometry)).collect();
+    // 设备实际用的纸张（按方向），与请求不同时作为提示带回任务结果；内容仍按 1:1 打印。
+    let (pw, ph) = dc.paper_px();
+    let used_mm = (px_to_mm(pw, geometry.dpi_x), px_to_mm(ph, geometry.dpi_y));
+    let warning = paper_mismatch((opts.page_width_mm, opts.page_height_mm), used_mm);
 
+    check(cancel)?;
     let doc = dc.start_doc(DOC_NAME, output)?;
     let mut drawn = 0;
     for _ in 0..repeats {
         for (index, rect) in rects.iter().enumerate() {
             hooks.before_page(doc.job_id(), drawn)?;
+            // 撤销时返回错误，`doc` 被丢弃时 `AbortDoc`，队列里不留半份文档。
+            check(cancel)?;
             let page = doc.start_page()?;
             render_page(lib, pdf, index, &dc, rect)?;
             page.finish()?;
             drawn += 1;
         }
     }
-    Ok(doc.finish()?.to_string())
+    check(cancel)?;
+    let job_id = doc.finish()?.to_string();
+    Ok(Submitted { job_id, warning })
+}
+
+/// 撤销检查点：开始文档前、每页（含我们自己重复的每一份）开始前、结束文档前。
+fn check(cancel: &CancelFlag) -> Result<(), PrintError> {
+    if cancel.is_cancelled() {
+        Err(PrintError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 /// 只在画这一页时持 PDFium 锁。
@@ -294,7 +325,7 @@ mod tests {
             }
         }
         let hooks = FailOnSecondPage { seen: Cell::new(None) };
-        let result = print_job(&pdf, &opts, Some(&out), &hooks);
+        let result = print_job(&pdf, &opts, Some(&out), &CancelFlag::new(), &hooks);
         let seen = hooks.seen;
         let job = seen.get().expect("没有开始任务");
         println!("任务 {job}：{result:?}");
@@ -307,6 +338,96 @@ mod tests {
         assert!(!job_exists(job), "AbortDoc 之后任务 {job} 仍在队列里");
         std::thread::sleep(Duration::from_secs(3));
         assert!(!out.exists(), "AbortDoc 之后不应有输出文件");
+    }
+
+    /// `wait` 之内 `out` 是否成为能解析的 PDF（是则返回页数）；用来断言撤销后没有完整的输出。
+    fn complete_outputs_after(out: &Path, wait: Duration) -> Option<usize> {
+        let start = Instant::now();
+        while start.elapsed() < wait {
+            if let Ok(bytes) = std::fs::read(out) {
+                if let Ok(doc) = lopdf::Document::load_mem(&bytes) {
+                    return Some(doc.get_pages().len());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        None
+    }
+
+    /// 打印中途撤销（任务表的超时就是这样撤销的）：第 1 页画完后设置撤销标志，
+    /// 第 2 页开始前停下，返回 `Cancelled`，`AbortDoc` 丢弃整份文档，队列里没有它，也没有完整的输出文件。
+    #[test]
+    #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
+    fn cancel_between_pages_aborts_the_job() {
+        setup();
+        let _s = serial();
+        let opts = PrintOptions {
+            printer: Some(pdf_printer()),
+            copies: 1,
+            page_width_mm: 100.0,
+            page_height_mm: 150.0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        struct CancelAfterFirstPage {
+            cancel: CancelFlag,
+            job: Cell<Option<u32>>,
+        }
+        impl JobHooks for CancelAfterFirstPage {
+            fn before_page(&self, job: u32, drawn: usize) -> Result<(), PrintError> {
+                self.job.set(Some(job));
+                if drawn == 1 {
+                    self.cancel.cancel();
+                }
+                Ok(())
+            }
+        }
+        let cancel = CancelFlag::new();
+        let hooks = CancelAfterFirstPage { cancel: cancel.clone(), job: Cell::new(None) };
+        let result = print_job(&two_page_pdf(), &opts, Some(&out), &cancel, &hooks);
+        let job = hooks.job.get().expect("没有开始任务");
+        println!("任务 {job}：{result:?}");
+        assert_eq!(result, Err(PrintError::Cancelled));
+        let start = Instant::now();
+        while job_exists(job) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(!job_exists(job), "撤销之后任务 {job} 仍在队列里");
+        let pages = complete_outputs_after(&out, Duration::from_secs(3));
+        println!("输出文件：存在={}，可解析的页数={pages:?}", out.exists());
+        assert_eq!(pages, None, "撤销之后不应有完整的输出文件");
+    }
+
+    /// 开始前就已撤销：不开始任务（钩子一次也没被调用），直接返回 `Cancelled`，没有输出文件。
+    #[test]
+    #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
+    fn cancelled_before_start_never_starts_a_job() {
+        setup();
+        let _s = serial();
+        let opts = PrintOptions {
+            printer: Some(pdf_printer()),
+            copies: 1,
+            page_width_mm: 100.0,
+            page_height_mm: 150.0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        struct NoPageExpected(Cell<bool>);
+        impl JobHooks for NoPageExpected {
+            fn before_page(&self, _job: u32, _drawn: usize) -> Result<(), PrintError> {
+                self.0.set(true);
+                Ok(())
+            }
+        }
+        let hooks = NoPageExpected(Cell::new(false));
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let result = print_job(&two_page_pdf(), &opts, Some(&out), &cancel, &hooks);
+        println!("{result:?}");
+        assert_eq!(result, Err(PrintError::Cancelled));
+        assert!(!hooks.0.get(), "已撤销的任务不应开始画页");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!out.exists(), "已撤销的任务不应有输出文件");
     }
 
     /// 等后台打印服务写完输出（最多 30 秒）。
@@ -348,7 +469,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pdf");
-        let job = print_job(&two_page_pdf(), &opts, Some(&out), &TwoRepeats).unwrap();
+        let job = print_job(&two_page_pdf(), &opts, Some(&out), &CancelFlag::new(), &TwoRepeats).unwrap().job_id;
         println!("任务号：{job}");
         let bytes = wait_for_output(&out);
         let doc = lopdf::Document::load_mem(&bytes).unwrap();

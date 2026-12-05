@@ -45,9 +45,45 @@ pub fn px_to_mm(px: i32, dpi: i32) -> f32 {
     (f64::from(px) * 25.4 / f64::from(dpi)) as f32
 }
 
+/// 判断纸张是否与请求相同时的容差（mm，每条边）。
+pub const PAPER_TOLERANCE_MM: f32 = 0.5;
+
+/// 打印机实际用的纸张与请求不同（任一边相差超过 [`PAPER_TOLERANCE_MM`]，宽对宽、高对高，
+/// 所以方向不同也算不同）时，给出给用户看的提示；相同时为 `None`。两组宽高都已按方向排列（mm）。
+pub fn paper_mismatch(requested_mm: (f32, f32), used_mm: (f32, f32)) -> Option<String> {
+    let (rw, rh) = requested_mm;
+    let (uw, uh) = used_mm;
+    if (rw - uw).abs() <= PAPER_TOLERANCE_MM && (rh - uh).abs() <= PAPER_TOLERANCE_MM {
+        return None;
+    }
+    Some(format!(
+        "请求的纸张是 {rw:.1}×{rh:.1} mm，打印机实际用的是 {uw:.1}×{uh:.1} mm；内容按 1:1 打印，没有缩放"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_paper_within_tolerance_is_not_reported() {
+        assert_eq!(paper_mismatch((100.0, 150.0), (100.0, 150.0)), None);
+        assert_eq!(paper_mismatch((210.0, 297.0), (210.02, 297.01)), None);
+        assert_eq!(paper_mismatch((210.0, 297.0), (209.5, 297.5)), None);
+    }
+
+    #[test]
+    fn different_paper_is_reported_with_both_sizes() {
+        let m = paper_mismatch((100.0, 150.0), (209.97, 297.01)).expect("应报告纸张不同");
+        assert_eq!(m, "请求的纸张是 100.0×150.0 mm，打印机实际用的是 210.0×297.0 mm；内容按 1:1 打印，没有缩放");
+        assert!(paper_mismatch((210.0, 297.0), (210.0, 297.6)).is_some());
+    }
+
+    #[test]
+    fn rotated_paper_is_reported() {
+        assert!(paper_mismatch((100.0, 150.0), (150.0, 100.0)).is_some());
+        assert!(paper_mismatch((297.0, 210.0), (210.0, 297.0)).is_some());
+    }
 
     const PT_PER_MM: f32 = 72.0 / 25.4;
 

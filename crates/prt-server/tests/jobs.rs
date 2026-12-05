@@ -4,12 +4,12 @@ use axum::http::{Method, Request, Response, StatusCode};
 use axum::Router;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use prt_print::{PrintBackend, PrintError, PrintOptions, Printer};
+use prt_print::{CancelFlag, PrintBackend, PrintError, PrintOptions, Printer, Submitted};
 use prt_server::{
     router, router_with_state, serve, Allowlist, AppState, Authorizer, HtmlRenderer, ServerDeps,
 };
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -1180,6 +1180,108 @@ async fn hung_print_fails_job_releases_slot_and_late_result_is_ignored() {
     }
     let id = submit_ok(&app, &token, html_content(), json!({})).await;
     assert_eq!(wait_finished(&app, &token, &id).await["status"], "done");
+}
+
+/// 打印一直卡到被撤销为止，记下是否收到了撤销。
+struct HangsUntilCancelled {
+    saw_cancel: Arc<AtomicBool>,
+}
+
+impl PrintBackend for HangsUntilCancelled {
+    fn list_printers(&self) -> Result<Vec<Printer>, PrintError> {
+        Ok(vec![])
+    }
+
+    fn print_pdf(&self, _pdf: &[u8], _opts: &PrintOptions) -> Result<String, PrintError> {
+        Err(PrintError::Spooler("任务表应调用 submit".into()))
+    }
+
+    fn submit(
+        &self,
+        _pdf: &[u8],
+        _opts: &PrintOptions,
+        cancel: &CancelFlag,
+    ) -> Result<Submitted, PrintError> {
+        let start = Instant::now();
+        while !cancel.is_cancelled() {
+            if start.elapsed() > WAIT {
+                return Err(PrintError::Spooler("一直没有被撤销".into()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.saw_cancel.store(true, Ordering::SeqCst);
+        Err(PrintError::Cancelled)
+    }
+}
+
+/// 打印超时与撤销是同一件事：任务表报超时的同时撤销后端的打印，后端在下一个检查点停下。
+#[tokio::test]
+async fn print_timeout_cancels_the_backend() {
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let f = fixture(Behavior::Succeed);
+    let mut deps = f.deps.clone();
+    deps.backend = Arc::new(HangsUntilCancelled { saw_cancel: saw_cancel.clone() });
+    let app = router_with_state(AppState::new(deps).with_print_timeout(SHORT));
+    let token = get_token(&app, ORIGIN_A).await;
+    let id = submit_ok(&app, &token, html_content(), json!({})).await;
+    let job = wait_finished(&app, &token, &id).await;
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(job["error"].as_str().unwrap().contains("超时"), "{job}");
+    let deadline = Instant::now() + WAIT;
+    while !saw_cancel.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "超时后后端没有收到撤销");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // 后端随后返回的“已撤销”不改动已结束的任务，错误仍是超时。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let job = job_status(&app, &token, &id).await;
+    assert!(job["error"].as_str().unwrap().contains("超时"), "{job}");
+}
+
+/// 后端带回的提示（例如打印机没用请求的纸张）出现在完成的任务里。
+struct WarnsAboutPaper;
+
+impl PrintBackend for WarnsAboutPaper {
+    fn list_printers(&self) -> Result<Vec<Printer>, PrintError> {
+        Ok(vec![])
+    }
+
+    fn print_pdf(&self, _pdf: &[u8], _opts: &PrintOptions) -> Result<String, PrintError> {
+        Ok("job-1".into())
+    }
+
+    fn submit(
+        &self,
+        _pdf: &[u8],
+        _opts: &PrintOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Submitted, PrintError> {
+        Ok(Submitted { job_id: "job-1".into(), warning: Some("纸张不是请求的尺寸".into()) })
+    }
+}
+
+#[tokio::test]
+async fn backend_warning_is_shown_on_the_done_job() {
+    let f = fixture(Behavior::Succeed);
+    let mut deps = f.deps.clone();
+    deps.backend = Arc::new(WarnsAboutPaper);
+    let app = router_with_state(AppState::new(deps));
+    let token = get_token(&app, ORIGIN_A).await;
+    let id = submit_ok(&app, &token, html_content(), json!({})).await;
+    let job = wait_finished(&app, &token, &id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["warning"], "纸张不是请求的尺寸", "{job}");
+}
+
+#[tokio::test]
+async fn done_job_without_warning_has_no_warning_field() {
+    let f = fixture(Behavior::Succeed);
+    let app = router(f.deps.clone());
+    let token = get_token(&app, ORIGIN_A).await;
+    let id = submit_ok(&app, &token, html_content(), json!({})).await;
+    let job = wait_finished(&app, &token, &id).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert!(job.get("warning").is_none(), "{job}");
 }
 
 /// 列打印机时卡住，直到闸门打开。

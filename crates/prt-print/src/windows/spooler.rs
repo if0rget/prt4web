@@ -1,7 +1,7 @@
 //! 枚举本机和已连接的网络打印机，解析打印机名，按打印选项准备 DEVMODE。
 
 use super::gdi::{self, wide};
-use crate::placement::{px_to_mm, DeviceGeometry};
+use crate::placement::{paper_mismatch, px_to_mm, DeviceGeometry};
 use crate::{PrintError, PrintOptions, Printer};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER};
@@ -170,7 +170,9 @@ pub struct PaperChoice {
     /// 完整的 DEVMODEW（含驱动私有部分），用于创建 DC。注意：打印时如果要由我们自己重复份数，
     /// `print_job` 会再把它的份数改成 1 并交驱动重新校正，实际用的不一定是这份原样。
     pub devmode: Vec<u8>,
-    /// 驱动接受了请求的纸张大小（校正后与请求相差不超过 0.5mm）。不接受时沿用驱动给出的纸张，不报错。
+    /// 驱动给出的纸张就是请求的纸张（宽对宽、高对高，相差不超过 0.5 mm）。A4 用标准纸张编号 `DMPAPER_A4` 请求，
+    /// 其他尺寸用 `DMPAPER_USER` 加宽高请求；这里比较的是量出来的结果，两种请求都适用。
+    /// 为 false 时沿用驱动给出的纸张，不报错；打印时由 `print_job` 把差异作为提示带回任务结果。
     pub custom_size_accepted: bool,
     /// 实际纸张的宽高（mm，已按方向；从信息上下文的 `PHYSICALWIDTH/HEIGHT` 量出）。
     pub paper_mm: (f32, f32),
@@ -260,6 +262,32 @@ fn is_a4(w: f32, h: f32) -> bool {
     (w.min(h) - 210.0).abs() <= 0.5 && (w.max(h) - 297.0).abs() <= 0.5
 }
 
+/// 在驱动给的默认 DEVMODE 上写入请求的纸张、方向和份数（之后还要交驱动校正）。
+fn request_paper(dm: &mut DEVMODEW, w: f32, h: f32, copies: u32) {
+    dm.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
+    // SAFETY: 打印机的 DEVMODE 用 union 里的 Anonymous1 这一组字段；都是普通整数，任何位模式都有效。
+    let p = unsafe { &mut dm.Anonymous1.Anonymous1 };
+    if is_a4(w, h) {
+        // 驱动不接受自定义纸张时会退回打印机的默认纸张（美国区域通常是 Letter），
+        // 所以 A4 要用标准纸张编号，不能指望默认值恰好是 A4。默认 DEVMODE 里可能带着自定义宽高，
+        // 偏向宽高字段的驱动会按它们选纸，所以清掉这两个标志。
+        p.dmPaperSize = DMPAPER_A4 as i16;
+        dm.dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH);
+    } else {
+        dm.dmFields |= DM_PAPERWIDTH | DM_PAPERLENGTH;
+        p.dmPaperSize = DMPAPER_USER as i16;
+        // 宽取短边、长取长边，方向另由 dmOrientation 表示。
+        p.dmPaperWidth = tenth_mm(w.min(h));
+        p.dmPaperLength = tenth_mm(w.max(h));
+    }
+    p.dmOrientation = if w > h { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT } as i16;
+    p.dmCopies = copies as i16;
+    if copies > 1 {
+        dm.dmFields |= DM_COLLATE;
+        dm.dmCollate = DMCOLLATE_TRUE;
+    }
+}
+
 /// 取打印机默认设置，按 `opts` 设自定义纸张、方向和份数，交驱动校正（不弹任何界面）。
 pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, PrintError> {
     let (w, h) = (opts.page_width_mm, opts.page_height_mm);
@@ -289,29 +317,8 @@ pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, Pr
     if r != IDOK {
         return Err(PrintError::Spooler(format!("无法读取打印机“{printer}”的默认设置")));
     }
-    // SAFETY: 驱动刚写入了完整的 DEVMODEW；union 里打印机用的是 Anonymous1 这一组字段。
-    unsafe {
-        let dm = &mut *pin;
-        dm.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
-        let p = &mut dm.Anonymous1.Anonymous1;
-        if is_a4(w, h) {
-            // 驱动不接受自定义纸张时会退回打印机的默认纸张（美国区域通常是 Letter），
-            // 所以 A4 要用标准纸张编号，不能指望默认值恰好是 A4。
-            p.dmPaperSize = DMPAPER_A4 as i16;
-        } else {
-            dm.dmFields |= DM_PAPERWIDTH | DM_PAPERLENGTH;
-            p.dmPaperSize = DMPAPER_USER as i16;
-            // 宽取短边、长取长边，方向另由 dmOrientation 表示。
-            p.dmPaperWidth = tenth_mm(w.min(h));
-            p.dmPaperLength = tenth_mm(w.max(h));
-        }
-        p.dmOrientation = if w > h { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT } as i16;
-        p.dmCopies = copies as i16;
-        if copies > 1 {
-            dm.dmFields |= DM_COLLATE;
-            dm.dmCollate = DMCOLLATE_TRUE;
-        }
-    }
+    // SAFETY: 驱动刚写入了完整的 DEVMODEW，pin 对齐且独占。
+    request_paper(unsafe { &mut *pin }, w, h, copies);
     // SAFETY: 两个缓冲区都至少 size 字节且对齐；不传 DM_IN_PROMPT，不弹界面。
     let r = unsafe {
         DocumentPropertiesW(
@@ -347,7 +354,52 @@ pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, Pr
     let g = ic.geometry()?;
     let (pw, ph) = ic.paper_px();
     let paper_mm = (px_to_mm(pw, g.dpi_x), px_to_mm(ph, g.dpi_y));
-    let custom_size_accepted = (paper_mm.0 - w).abs() <= 0.5 && (paper_mm.1 - h).abs() <= 0.5;
+    let custom_size_accepted = paper_mismatch((w, h), paper_mm).is_none();
 
     Ok(PaperChoice { devmode, custom_size_accepted, paper_mm, copies_by_driver, collate_by_driver })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a4_is_recognised_in_both_orientations_within_half_a_millimetre() {
+        assert!(is_a4(210.0, 297.0));
+        assert!(is_a4(297.0, 210.0));
+        assert!(is_a4(210.5, 297.0));
+        assert!(!is_a4(211.0, 297.0));
+        assert!(!is_a4(100.0, 150.0));
+    }
+
+    /// 默认 DEVMODE 里带着驱动自己的自定义宽高（例如上次的设置），A4 请求必须清掉它们，
+    /// 否则偏向宽高字段的驱动仍会按它们选纸。
+    #[test]
+    fn a4_request_clears_inherited_custom_width_and_length() {
+        let mut dm = DEVMODEW { dmFields: DM_PAPERWIDTH | DM_PAPERLENGTH, ..Default::default() };
+        dm.Anonymous1.Anonymous1.dmPaperWidth = 2159;
+        dm.Anonymous1.Anonymous1.dmPaperLength = 2794;
+        request_paper(&mut dm, 210.0, 297.0, 1);
+        assert!(!dm.dmFields.contains(DM_PAPERWIDTH), "{:?}", dm.dmFields);
+        assert!(!dm.dmFields.contains(DM_PAPERLENGTH), "{:?}", dm.dmFields);
+        assert!(dm.dmFields.contains(DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES));
+        // SAFETY: 同上。
+        let p = unsafe { dm.Anonymous1.Anonymous1 };
+        assert_eq!(p.dmPaperSize, DMPAPER_A4 as i16);
+        assert_eq!(p.dmOrientation, DMORIENT_PORTRAIT as i16);
+    }
+
+    #[test]
+    fn custom_request_sets_short_side_as_width_and_orientation() {
+        let mut dm = DEVMODEW::default();
+        request_paper(&mut dm, 100.0, 60.0, 2);
+        assert!(dm.dmFields.contains(DM_PAPERWIDTH | DM_PAPERLENGTH | DM_COLLATE));
+        // SAFETY: 写过的 union 普通整数字段。
+        let p = unsafe { dm.Anonymous1.Anonymous1 };
+        assert_eq!(p.dmPaperSize, DMPAPER_USER as i16);
+        assert_eq!((p.dmPaperWidth, p.dmPaperLength), (600, 1000));
+        assert_eq!(p.dmOrientation, DMORIENT_LANDSCAPE as i16);
+        assert_eq!(p.dmCopies, 2);
+        assert_eq!(dm.dmCollate, DMCOLLATE_TRUE);
+    }
 }

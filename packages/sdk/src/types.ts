@@ -111,6 +111,8 @@ export interface Job {
   id: string;
   status: JobStatus;
   error?: string;
+  /** 任务已完成，但有需要告诉用户的情况，例如打印机没有用请求的纸张（内容仍按 1:1 打印） */
+  warning?: string;
 }
 
 export interface ConnectOptions {

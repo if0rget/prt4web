@@ -335,7 +335,7 @@ pub fn print_error(e: PrintError) -> ApiError {
         PrintError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
         PrintError::NoPrinter => (StatusCode::NOT_FOUND, "no_printer"),
         PrintError::PrinterNotFound(_) => (StatusCode::NOT_FOUND, "printer_not_found"),
-        PrintError::Spooler(_) | PrintError::Io(_) => {
+        PrintError::Spooler(_) | PrintError::Io(_) | PrintError::Cancelled => {
             (StatusCode::INTERNAL_SERVER_ERROR, "printer_error")
         }
     };
