@@ -73,6 +73,8 @@ pnpm --filter agent tauri dev
 pnpm --filter agent tauri build --debug --no-bundle && target/debug/prt4web-agent
 ```
 
+**隔离数据目录**：设置环境变量 `PRT4WEB_HOME`（必须是绝对路径，否则 Agent 弹出错误并拒绝启动），Agent 的配置、缓存、数据就分别放在其下的 `config`、`cache`、`data`，不碰系统里的真实配置；端到端测试用它。注意单实例限制仍是全局的：`PRT4WEB_HOME` 不同的两个 Agent 仍算同一个实例，后启动的会退出并唤起先启动的那个。
+
 **运行示例页**
 
 ```bash

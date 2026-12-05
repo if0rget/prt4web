@@ -3,6 +3,7 @@
 pub mod authorizer;
 pub mod commands;
 pub mod html2pdf;
+pub mod paths;
 pub mod tls_store;
 
 use authorizer::{DialogAuthorizer, PendingAuthorizations};
@@ -60,8 +61,47 @@ pub fn run() {
         });
 }
 
+/// 解析并创建数据目录（只在启动时做一次）。
+fn resolve_dirs(app: &AppHandle) -> Result<paths::Dirs, String> {
+    let system = {
+        let p = app.path();
+        let err = |e: tauri::Error| format!("找不到系统目录：{e}");
+        paths::Dirs {
+            config: p.app_config_dir().map_err(err)?,
+            cache: p.app_cache_dir().map_err(err)?,
+            data: p.app_local_data_dir().map_err(err)?,
+        }
+    };
+    let home = std::env::var_os(paths::HOME_ENV);
+    let overridden = home.is_some();
+    let dirs = paths::resolve(home.as_deref(), system)?;
+    if overridden {
+        paths::create_all(&dirs)?;
+    }
+    Ok(dirs)
+}
+
+/// 弹出错误对话框，用户确认后以非零退出码退出。
+fn fail_startup(app: &AppHandle, message: String) {
+    eprintln!("{message}");
+    let exit_app = app.clone();
+    app.dialog()
+        .message(message)
+        .title("prt4web")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| exit_app.exit(1));
+}
+
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let config_dir = app.path().app_config_dir()?;
+    let dirs = match resolve_dirs(app) {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            fail_startup(app, format!("prt4web 无法确定数据目录：\n\n{e}"));
+            return Ok(());
+        }
+    };
+    let config_dir = dirs.config.clone();
+    app.manage(dirs);
     let allowlist = Arc::new(Allowlist::load(config_dir.join("allowed-origins.json")));
     let pending = Arc::new(PendingAuthorizations::default());
     let deps = ServerDeps {

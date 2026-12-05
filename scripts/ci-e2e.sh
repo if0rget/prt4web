@@ -32,9 +32,11 @@ if [ "${E2E_EXPECT_TRANSLATED:-0}" = 1 ] && [ "$file_printer" = "Print to File" 
   exit 1
 fi
 
-# 独立的配置、缓存、数据目录；预先放好允许的来源，免去授权弹窗。
-export XDG_CONFIG_HOME=$work/config XDG_CACHE_HOME=$work/cache XDG_DATA_HOME=$work/data
-config=$XDG_CONFIG_HOME/io.github.if0rget.prt4web
+# Agent 自己的配置、缓存、数据目录用 PRT4WEB_HOME 隔离；预先放好允许的来源，免去授权弹窗。
+# XDG 变量仍要保留：WebKitGTK/GTK 自己的数据（设置窗口的浏览数据等）不经过 PRT4WEB_HOME。
+export PRT4WEB_HOME=$work/home
+export XDG_CONFIG_HOME=$work/xdg-config XDG_CACHE_HOME=$work/xdg-cache XDG_DATA_HOME=$work/xdg-data
+config=$PRT4WEB_HOME/config
 mkdir -p "$config"
 printf '{"origins":["%s"]}\n' "$origin" > "$config/allowed-origins.json"
 

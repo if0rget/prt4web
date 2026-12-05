@@ -1,5 +1,6 @@
 //! Linux：用 WebKitGTK 把 HTML 打印成 PDF。
 
+use crate::paths::Dirs;
 use prt_core::{HtmlPage, Orientation};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -181,11 +182,7 @@ impl RenderState {
     fn web_data_dir(&self, app: &AppHandle) -> Result<PathBuf, String> {
         self.web_data_dir
             .get_or_init(|| {
-                let dir = app
-                    .path()
-                    .app_cache_dir()
-                    .map_err(|e| format!("找不到缓存目录：{e}"))?
-                    .join("render-webview");
+                let dir = app.state::<Dirs>().cache.join("render-webview");
                 match std::fs::remove_dir_all(&dir) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
