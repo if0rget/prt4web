@@ -231,8 +231,10 @@ pub(crate) fn single_copy_devmode(printer: &str, devmode: &[u8]) -> Result<Vec<u
         return Err(PrintError::Spooler(format!("打印机“{printer}”不接受单份打印的设置")));
     }
     // SAFETY: 驱动刚写入了校正后的完整 DEVMODEW。
-    let copies = unsafe { (*pout).Anonymous1.Anonymous1.dmCopies };
-    if copies != 1 {
+    let (has_copies, copies) =
+        unsafe { ((*pout).dmFields.contains(DM_COPIES), (*pout).Anonymous1.Anonymous1.dmCopies) };
+    // 驱动不支持份数时会清掉 DM_COPIES，此时 dmCopies 没有意义，驱动只会打一份。
+    if has_copies && copies != 1 {
         return Err(PrintError::Spooler(format!(
             "打印机“{printer}”不接受把份数设为 1（驱动改成了 {copies}），为避免多打，已取消打印"
         )));
