@@ -11,3 +11,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# 第三方预编译二进制（scripts/fetch-pdfium.mjs 下载）
+vendor/

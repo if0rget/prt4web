@@ -68,6 +68,10 @@ jobs:
       - name: SDK build
         run: pnpm --filter @prt4web/sdk build
 
+      - name: Fetch PDFium (Windows)
+        if: matrix.name == 'windows'
+        run: pnpm fetch:pdfium
+
       - name: Cargo test
         run: cargo test --workspace
 

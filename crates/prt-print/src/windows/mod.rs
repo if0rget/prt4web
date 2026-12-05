@@ -1,5 +1,6 @@
 //! Windows 出纸后端：通过 winspool / GDI 打印。
 
+pub mod pdfium;
 pub mod spooler;
 
 use crate::{PrintBackend, PrintError, PrintOptions, Printer};

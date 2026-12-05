@@ -1,0 +1,11 @@
+{
+  "version": "chromium/8193",
+  "pdfium": "160.0.8193.0",
+  "source": "https://github.com/bblanchon/pdfium-binaries",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8193/pdfium-win-x64.tgz",
+      "sha256": "7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f"
+    }
+  }
+}

@@ -3343,6 +3343,7 @@ dependencies = [
 name = "prt-print"
 version = "0.1.0"
 dependencies = [
+ "libloading 0.9.1",
  "pdfinfo",
  "prt-core",
  "prt-render",
