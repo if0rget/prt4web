@@ -16,6 +16,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # 挂住的打印测试不能占满默认的 6 小时。
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -118,8 +120,67 @@ jobs:
           E2E_EXPECT_TRANSLATED: "1"
         run: xvfb-run -a dbus-run-session -- scripts/ci-e2e.sh
 
+      # 以下几步只在 Windows 上跑：真实的 winspool/GDI 与 PDFium，以及 WebView2 渲染 HTML。
+      # 每一步只打到 Microsoft Print to PDF，输出到临时文件；不会向其他打印机发任务。
+      # 用 !cancelled()，前一步失败时后面几步照样跑，方便一次看到全部结果（任务仍记为失败）。
+      - name: Windows spooler test
+        if: matrix.name == 'windows' && !cancelled()
+        run: cargo test -p prt-print --test windows_spooler -- --nocapture
+
+      - name: List printers on the runner
+        if: matrix.name == 'windows' && !cancelled()
+        shell: pwsh
+        run: Get-Printer | Format-Table Name, DriverName, PortName -AutoSize
+
+      - name: Ensure Microsoft Print to PDF exists
+        if: matrix.name == 'windows' && !cancelled()
+        shell: pwsh
+        run: |
+          if (Get-Printer -Name 'Microsoft Print to PDF' -ErrorAction SilentlyContinue) { Write-Host 'already present'; exit 0 }
+          Write-Host 'missing, trying Enable-WindowsOptionalFeature'
+          try { Enable-WindowsOptionalFeature -Online -FeatureName Printing-PrintToPDFServices-Features -All -NoRestart | Out-Host } catch { Write-Host "feature: $_" }
+          if (-not (Get-Printer -Name 'Microsoft Print to PDF' -ErrorAction SilentlyContinue)) {
+            Write-Host 'still missing, trying Add-Printer'
+            try { Add-Printer -Name 'Microsoft Print to PDF' -DriverName 'Microsoft Print To PDF' -PortName 'PORTPROMPT:' } catch { Write-Host "Add-Printer: $_" }
+          }
+          Get-Printer | Format-Table Name, DriverName, PortName -AutoSize
+          if (-not (Get-Printer -Name 'Microsoft Print to PDF' -ErrorAction SilentlyContinue)) { Write-Error 'Microsoft Print to PDF is not available on this runner'; exit 1 }
+
+      - name: Windows print-to-PDF integration test
+        if: matrix.name == 'windows' && !cancelled()
+        run: cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture
+
+      - name: Windows prt-print ignored unit tests
+        if: matrix.name == 'windows' && !cancelled()
+        run: cargo test -p prt-print --lib -- --include-ignored --nocapture
+
+      - name: Build agent (debug, Windows)
+        if: matrix.name == 'windows' && !cancelled()
+        run: pnpm --filter agent tauri build --debug --no-bundle
+
+      - name: HTML end-to-end (Windows)
+        if: matrix.name == 'windows' && !cancelled()
+        shell: pwsh
+        run: scripts/ci-e2e.ps1
+
       - name: Tauri build
+        if: ${{ !cancelled() }}
         run: pnpm --filter agent tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Installer contains pdfium.dll (Windows)
+        if: matrix.name == 'windows' && !cancelled()
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
+          if (-not $setup) { Write-Error 'no NSIS installer found'; exit 1 }
+          $dir = Join-Path $env:RUNNER_TEMP 'prt4web-install'
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait
+          Get-ChildItem $dir | Format-Table Name, Length
+          $ok = Test-Path (Join-Path $dir 'pdfium.dll')
+          if (Test-Path (Join-Path $dir 'uninstall.exe')) {
+            Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+          }
+          if (-not $ok) { Write-Error 'pdfium.dll is missing from the installed files'; exit 1 }
 
       - name: Upload installers
         uses: actions/upload-artifact@v7
