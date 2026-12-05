@@ -110,7 +110,8 @@ scripts/win.sh --no-sync cargo test -p prt-core  # 跳过同步（刚同步过�
 
 - 需要先在 Windows 上装好 Rust（MSVC）、Visual Studio Build Tools（C++）、Node.js 和 pnpm，并在 WSL 里装 `rsync`。
 - 同步目录可用环境变量 `PRT4WEB_WIN_DIR` 修改（WSL 路径，默认 `/mnt/c/dev/prt4web`）；`target/`、`node_modules/` 等不会同步，也不会被删除。
-- 命令的退出码即脚本的退出码；不在 WSL 里（没有 `cmd.exe`）时退出码为 2。
+- 参数里不能有 `& | < > ^ % " !` 和换行（cmd.exe 会曲解它们），否则脚本直接拒绝并以退出码 2 退出；空格可以用。
+- 命令的退出码即脚本的退出码；不在 WSL 里（没有 `cmd.exe`）、同步失败等脚本自身的错误同样是 2。
 - 涉及真实打印的测试只能打到 `Microsoft Print to PDF` 并指定输出文件，不要对默认打印机出纸。
 
 ## 文档
