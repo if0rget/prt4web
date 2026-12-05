@@ -157,7 +157,8 @@ jobs:
           $out = cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture 2>&1 | ForEach-Object { "$_" }
           $code = $LASTEXITCODE
           $out | Out-Host
-          $tail = ($out | Select-Object -Last 40) -join '%0A'
+          $interesting = $out | Where-Object { $_ -match 'panicked|assert|left|right|输出页|---- |纸|paper|custom|驱动' }
+          $tail = (($interesting | Select-Object -First 60) -join '%0A')
           if ($code -ne 0) { Write-Host "::error title=print-to-pdf exit $code::$tail" }
           exit $code
 
