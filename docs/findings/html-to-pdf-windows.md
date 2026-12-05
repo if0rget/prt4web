@@ -75,7 +75,7 @@
 
 Tauri 给每个网页视图注入 `__TAURI_INTERNALS__`（含 `invoke`、调用密钥所在的 IPC 代码）、`isTauri`、对话框插件对 `alert`/`confirm` 的替换等，wry 注入 `window.ipc`；在 Windows 上它们都是 `AddScriptToExecuteOnDocumentCreated` 脚本，对**所有**文档（包括 `http://prtdoc.<id>/`）执行，定义成不可删除、不可改写的属性，也不能靠文档自己的脚本先占位。最初实测文档里 `typeof __TAURI_INTERNALS__` 是 `object`，`chrome.webview.postMessage` 是 `function`，Tauri 对话框插件替换了 `confirm`（返回 Promise），文档还能改写 `window.fetch` 截获 Tauri IPC 的请求地址和请求头。
 
-做法：WebView2 给同一网页视图里登记的脚本按顺序编号（实测 `"1"`、`"2"`……，每个渲染窗口里我们登记的那段空脚本都是 `"12"`）。加固时再登记一段空脚本拿到它的编号 N，然后 `RemoveScriptToExecuteOnDocumentCreated("1"…"N")`。因为这依赖观察到的编号规则，撤掉后先导航到一个固定的检查页（`data:text/html;…,<!doctype html><title>check</title>`），用 `ExecuteScript` 检查 `__TAURI_INTERNALS__`、`__TAURI__`、`ipc`、`isTauri` 四个全局对象都不存在，才加载文档；编号不是正整数或检查不通过时渲染失败。验证这个检查有效：临时去掉撤销步骤时，检查页上看到 `"object undefined object boolean"`，渲染按预期失败（500「撤掉注入脚本后页面里仍有 Tauri 接口」）。
+做法：WebView2 给同一网页视图里登记的脚本按顺序编号（实测 `"1"`、`"2"`……，每个渲染窗口里我们登记的那段空脚本都是 `"12"`）。加固时再登记一段空脚本拿到它的编号 N，然后 `RemoveScriptToExecuteOnDocumentCreated("1"…"N")`。因为这依赖观察到的编号规则，撤掉后先导航到一个固定的检查页（`data:text/html;…,<!doctype html><title>check</title>`），用 `ExecuteScript` 检查 `__TAURI_INTERNALS__`、`__TAURI__`、`ipc`、`isTauri` 四个全局对象都不存在，才加载文档；编号不是正整数或检查不通过时渲染失败。验证这个检查有效：临时去掉撤销步骤时，检查页上看到 `"object undefined object boolean"`，渲染按预期失败（500，当时的提示是「撤掉注入脚本后页面里仍有 Tauri 接口」；现在代码里的提示是「渲染窗口加固失败：检查页上仍有 Tauri 接口或原生的 window.print（…）」）。
 
 撤掉之后文档里：`__TAURI_INTERNALS__`、`__TAURI__`、`ipc`、`isTauri` 都是 `undefined`，`__TAURI_INTERNALS__.invoke(…)` 抛 `TypeError`；`alert`/`confirm`/`prompt` 是浏览器原生的（被上面的对话框拦截处理）。渲染窗口本来就不在任何 capability 里，即使接口还在，调用也会被拒绝；撤掉是为了让文档完全接触不到，也看不到调用密钥。
 
@@ -109,4 +109,5 @@ Tauri 给每个网页视图注入 `__TAURI_INTERNALS__`（含 `invoke`、调用�
 - WebView2 是否对**每个**文档请求都先触发 `WebResourceRequested`：拦截被取消导航的请求依赖这一点；实测顶层导航成立，WebView2 文档没有说明例外，子框架路径没有被测到（先被 `frame-src 'none'` 挡住）。
 - 发布版（release）构建；只测了调试版。
 - 其他 Windows 版本和 WebView2 Runtime 版本（只测了 26300 / 158.0.4370.61）。
+- **最低 WebView2 Runtime 版本**：文档请求过滤必须用 `ICoreWebView2_22`（`AddWebResourceRequestedFilterWithRequestSourceKinds`），还用到 `ICoreWebView2_18`、`ICoreWebView2_8`。运行时没有这些接口时渲染失败（拒绝渲染，不会不加固就渲染）。具体从哪个 Runtime 版本起提供 `_22`，本地能查到的只有 webview2-com-sys 的绑定和 SDK 版本说明，没有确认，这里不写数字；只验证过 158.0.4370.61。
 - 长时间、大量并发渲染下配置目录的积累程度。

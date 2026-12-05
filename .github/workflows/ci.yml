@@ -168,20 +168,48 @@ jobs:
         if: ${{ !cancelled() }}
         run: pnpm --filter agent tauri build --bundles ${{ matrix.bundles }}
 
-      - name: Installer contains pdfium.dll (Windows)
+      # 静默安装到临时目录，确认带有 pdfium.dll，再用装好的 exe（发布版）跑一遍端到端预览，最后一定卸载并确认文件已删除。
+      # 端到端脚本不提交打印任务。发布版首次运行会登记开机自启（只在这台一次性的 runner 上）。
+      - name: Install, run installed agent, uninstall (Windows)
         if: matrix.name == 'windows' && !cancelled()
         shell: pwsh
         run: |
           $setup = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
           if (-not $setup) { Write-Error 'no NSIS installer found'; exit 1 }
           $dir = Join-Path $env:RUNNER_TEMP 'prt4web-install'
-          Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait
-          Get-ChildItem $dir | Format-Table Name, Length
-          $ok = Test-Path (Join-Path $dir 'pdfium.dll')
-          if (Test-Path (Join-Path $dir 'uninstall.exe')) {
-            Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+          $exe = Join-Path $dir 'prt4web-agent.exe'
+          $dll = Join-Path $dir 'pdfium.dll'
+          $problems = @()
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          Write-Host "installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { $problems += "installer exit code $($p.ExitCode)" }
+          try {
+            if (Test-Path $dir) { Get-ChildItem $dir | Format-Table Name, Length }
+            if (-not (Test-Path $dll)) { $problems += 'pdfium.dll is missing from the installed files' }
+            if (-not (Test-Path $exe)) {
+              $problems += 'prt4web-agent.exe is missing from the installed files'
+            } else {
+              pwsh -NoProfile -File scripts/ci-e2e.ps1 -Agent $exe
+              if ($LASTEXITCODE -ne 0) { $problems += "end-to-end test against the installed exe failed (exit $LASTEXITCODE)" }
+            }
+          } finally {
+            $un = Join-Path $dir 'uninstall.exe'
+            if (Test-Path $un) {
+              # _?= makes the uninstaller run in place instead of re-spawning from temp, so -Wait really waits.
+              $u = Start-Process -FilePath $un -ArgumentList '/S', "_?=$dir" -Wait -PassThru
+              Write-Host "uninstaller exit code: $($u.ExitCode)"
+              if ($u.ExitCode -ne 0) { $problems += "uninstaller exit code $($u.ExitCode)" }
+            } else {
+              $problems += 'uninstall.exe is missing'
+            }
+            $deadline = (Get-Date).AddSeconds(30)
+            while (((Test-Path $dll) -or (Test-Path $exe)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (Test-Path $dll) { $problems += 'pdfium.dll is still there after uninstall' }
+            if (Test-Path $exe) { $problems += 'prt4web-agent.exe is still there after uninstall' }
+            if (Test-Path $dir) { Write-Host 'left after uninstall:'; Get-ChildItem -Recurse $dir | Format-Table FullName }
           }
-          if (-not $ok) { Write-Error 'pdfium.dll is missing from the installed files'; exit 1 }
+          if ($problems.Count -gt 0) { $problems | ForEach-Object { Write-Error $_ -ErrorAction Continue }; exit 1 }
+          Write-Host 'installed agent started, previewed, and was uninstalled cleanly'
 
       - name: Upload installers
         uses: actions/upload-artifact@v7

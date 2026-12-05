@@ -5,6 +5,8 @@
 # It NEVER submits a print job. It stops only the agent process it started, and removes its temp dir.
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ci-e2e.ps1 [-Agent <path to prt4web-agent.exe>]
+# -Agent defaults to the debug build (target\debug). CI also runs it against the exe installed by the NSIS installer.
+# Run it from a repository checkout either way: pdfinfo is run with cargo from the repository root.
 # Works in Windows PowerShell 5.1 and pwsh 7. Keep this file ASCII-only: Chinese text is built from code points.
 param([string]$Agent)
 

@@ -4,11 +4,13 @@
 
 > **项目状态：开发中。** M1-a（Linux 链路）和 M1-b（Windows 链路：WebView2 渲染 HTML、PDFium + GDI 打到打印机、NSIS 安装包）已实现，但**没有用任何真实物理打印机出过纸**。验证程度分三档：
 >
-> - **CI 里验证**：Linux（Ubuntu）用 cups-pdf 虚拟打印机走通模板 PDF 到 CUPS 出文件，并在 `zh_CN.UTF-8` 下把中文 HTML 渲染成 PDF。Windows（`windows-latest`）对 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML 和模板预览端到端、安装包里带有 `pdfium.dll`。macOS 任务只编译和跑测试，没有 macOS 的打印链路。
+> - **CI 里验证**：Linux（Ubuntu）用 cups-pdf 虚拟打印机走通模板 PDF 到 CUPS 出文件，并在 `zh_CN.UTF-8` 下把中文 HTML 渲染成 PDF。Windows（`windows-latest`）对 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML 和模板预览端到端（调试版，以及静默安装后安装目录里的发布版 exe）、安装包里带有 `pdfium.dll`、卸载后文件被删除。macOS 任务只编译和跑测试，没有 macOS 的打印链路。
 > - **只在一台 Windows 11 开发机上验证**：在 `Microsoft Print to PDF` 上位置误差不超过 0.1 mm、份数与逐份、WebView2 渲染的纸张尺寸和页边距、安装包静默安装与卸载、缺少 `pdfium.dll` 时打印任务以 `failed` 结束而 Agent 不崩溃。
-> - **没有验证**：任何真实打印机（含文字清晰度、不可打印边距、驱动对自定义纸张的处理）、托盘、授权弹窗、设置页、开机自启、安装包的 SmartScreen 提示。
+> - **没有验证**：任何真实打印机（含文字清晰度、不可打印边距、驱动对自定义纸张的处理，以及宽大于高的标签（如 100×60 mm）在标签机上会不会转了 90°）、托盘、授权弹窗、设置页、开机自启、安装包的 SmartScreen 提示。
 >
-> Windows 上驱动不接受自定义纸张时，只有 A4 会改用标准纸张编号，其他标准纸张（Letter、A5 等）退回驱动的默认纸张，内容仍按 1:1 不缩放。详见[待办事项](docs/backlog.md)和 [Windows 打印验证结论](docs/findings/windows-printing.md)。
+> 在 Windows 上，**还没有一次通过 Agent 的 `POST /v1/print` 成功打印过**：只有出纸后端的测试打到了 `Microsoft Print to PDF`，经 HTTP 的打印只走过失败路径（缺少 `pdfium.dll` 时任务以 `failed` 结束）。
+>
+> Windows 上驱动不接受自定义纸张时，只有 A4 会改用标准纸张编号，其他标准纸张（Letter、A5 等）退回驱动的默认纸张，内容仍按 1:1 不缩放；这时任务结果的 `warning` 会写明请求的和实际用的纸张。详见[待办事项](docs/backlog.md)和 [Windows 打印验证结论](docs/findings/windows-printing.md)。
 
 ## 为什么需要它
 

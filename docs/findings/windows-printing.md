@@ -17,10 +17,11 @@
 
 1. 先解析打印机名（`spooler::resolve`）；未知打印机在这里失败，不创建任何 GDI 对象（测试里比较了 `GetGuiResources` 前后一致）。
 2. 加载 PDFium，读出页数和每页尺寸。PDF 无效时返回 `Io` 错误，不产生打印任务。
-3. `spooler::devmode_for`：`OpenPrinterW` → `DocumentPropertiesW` 取默认 DEVMODE → 设 `DMPAPER_USER`、`dmPaperWidth`=短边、`dmPaperLength`=长边（0.1 mm）、`dmOrientation`（宽 > 高为横向）、`dmCopies`（1–999，>1 时 `DMCOLLATE_TRUE`）→ `DocumentPropertiesW(DM_IN_BUFFER | DM_OUT_BUFFER)` 让驱动校正（不弹界面）。
-   - 实际纸张不靠解读 `dmPaperSize/Width/Length`（各家驱动写法不同），而是用校正后的 DEVMODE 建一个信息上下文（`CreateICW`，不产生任务），读 `PHYSICALWIDTH/HEIGHT` 和 `LOGPIXELSX/Y` 换算成 mm；与请求相差超过 0.5 mm 记为 `custom_size_accepted = false`，沿用驱动的纸张，不报错。
+3. `spooler::devmode_for`：`OpenPrinterW` → `DocumentPropertiesW` 取默认 DEVMODE → 请求 A4（210×297，任一方向，容差 0.5 mm）时设标准纸张编号 `DMPAPER_A4` 并清掉 `DM_PAPERWIDTH | DM_PAPERLENGTH`（驱动退回默认纸张时美国区域常是 Letter，所以 A4 不靠自定义尺寸）；其他尺寸设 `DMPAPER_USER`、`dmPaperWidth`=短边、`dmPaperLength`=长边（0.1 mm）；然后设 `dmOrientation`（宽 > 高为横向）、`dmCopies`（1–999，>1 时 `DMCOLLATE_TRUE`）→ `DocumentPropertiesW(DM_IN_BUFFER | DM_OUT_BUFFER)` 让驱动校正（不弹界面）。
+   - 实际纸张不靠解读 `dmPaperSize/Width/Length`（各家驱动写法不同），而是用校正后的 DEVMODE 建一个信息上下文（`CreateICW`，不产生任务），读 `PHYSICALWIDTH/HEIGHT` 和 `LOGPIXELSX/Y` 换算成 mm；与请求相差超过 0.5 mm 记为 `custom_size_accepted = false`，沿用驱动的纸张，不报错。打印时用真正打印的 DC 再量一次，不同就在任务结果的 `warning` 里写明“请求的、实际用的、内容按 1:1 打印”（`placement::paper_mismatch`）。
    - 份数交给驱动的条件：校正后 `dmCopies` 等于请求，并且（文档多于一页时）驱动保留了 `DM_COLLATE` + `DMCOLLATE_TRUE`。否则把 DEVMODE 里的份数改成 1、逐份改成 `DMCOLLATE_FALSE`，交驱动重新校正并确认份数确实是 1（驱动不肯就让任务失败，不冒险打出“份数 × 份数”），由我们把整份文档重复画 `copies` 遍，保证多页多份的顺序是 1,2,1,2，绝不是 1,1,2,2（判断是纯函数 `repeat_ourselves`，有单元测试）。
 4. `CreateDCW` → `StartDocW`（返回的任务号就是 `print_pdf` 的返回值）→ 每页 `StartPage` → 渲染 → `EndPage` → `EndDoc`。DC、文档、页面都是 RAII 守卫（`windows/gdi.rs`）：文档没有 `finish()` 就被丢弃时 `AbortDoc`。
+   撤销：任务表打印超时时设置撤销标志（`CancelFlag`），后端在开始文档前、每页（含我们重复的每一份）开始前、`EndDoc` 前检查，已撤销就返回 `Cancelled`，文档被 `AbortDoc` 丢弃。实测（`Microsoft Print to PDF`，测试钩子在第 1 页画完后撤销）：返回 `Cancelled`，任务从队列消失，3 秒内没有输出文件。卡在系统调用里（驱动、`EndDoc`、保存对话框）时要等它返回才会检查。
 5. 位置：页面矩形 = 起点 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`，宽高 `round(pt / 72 × LOGPIXELSX/Y)`（`crate::placement`，纯函数，三个平台都跑单元测试，覆盖非零偏移和 X/Y 不同的 DPI）。不缩放到纸张，也不缩放到可打印区域；页面比纸大时超出部分被裁掉。
 6. PDFium 锁只在画每一页时持有，每页重新从内存打开一次文档。理由：`StartPage` / `EndPage` / `EndDoc` 会走后台打印服务和驱动，可能很慢（实测 `EndDoc` 在 `Microsoft Print to PDF` 上 0.5–0.9 s），持锁跨越整份文档会让其他 PDFium 用户（如预览）一起等。
    代价不小：每页都要重新解析交叉引用表、页面树和该页的资源（字体、图片等）；由我们重复份数时还要再乘以份数。页数多、资源大的文档会明显变慢（没有测过大文档）。
@@ -73,7 +74,7 @@ PDFium 往打印机 DC 画文字时默认把字形转成路径（只有调用实
 - **任何真实打印机。** 没有打过一张纸。
 - **文字清晰度**：轮廓文字在激光机、热敏机上的实际效果，尤其是小字号（6–8 pt）中文在 203 dpi 热敏机上。
 - **不可打印边距的校正**：`Microsoft Print to PDF` 的 `PHYSICALOFFSETX/Y` 都是 0，所以“起点移到 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`”这一步在真机上是否让内容正好落在纸张物理左上角，只有纯函数单元测试，没有实物证明。被不可打印边距裁掉的内容是否符合预期也没看过。
-- **自定义纸张**：热敏标签机通常接受自定义纸张（或有 100×150 等预设），但驱动是否接受 `DMPAPER_USER`、是否会自动旋转、是否有自己的“缩放到纸张”选项覆盖我们的设置，都没验证。
+- **自定义纸张**：热敏标签机通常接受自定义纸张（或有 100×150 等预设），但驱动是否接受 `DMPAPER_USER`、是否会自动旋转、是否有自己的“缩放到纸张”选项覆盖我们的设置，都没验证。宽大于高的尺寸（如 100×60 mm 标签）现在按“宽 60、长 100、横向”请求，而标签机驱动通常把纸定义为“宽 × 走纸长度”的纵向纸，可能因此打转 90°（审查时的推断，见待办事项“高”）。
 - **驱动处理份数**：只看到 `Microsoft Print to PDF` 保留 `dmCopies`。驱动声称接受份数却实际只出一份的情况我们发现不了。“由我们重复”的路径只在 `Microsoft Print to PDF`（多页多份，因不保留逐份）上实测过，没有在真实打印机上走过。
 - **把份数藏在驱动私有区的驱动**：我们只读写 DEVMODE 的公共字段 `dmCopies` / `dmCollate`。有的驱动把份数另存在 DEVMODE 末尾的私有数据里（`dmDriverExtra` 部分），改公共字段可能不生效；我们在改成 1 后会重新校正并检查公共字段，但私有区里的份数检查不到，这类驱动没有测过。
 - **逐份打印（collation）**：从没观察过驱动对多页多份的实际出纸顺序。`Microsoft Print to PDF` 的两份测试是单页文档；驱动“保留了 `DMCOLLATE_TRUE` 却按 1,1,2,2 出纸”的情况我们发现不了。

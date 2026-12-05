@@ -54,7 +54,7 @@ prt4web 是一个开源的 Web 打印方案，对标 [Lodop / C-Lodop](https://w
 | Agent 界面 | Vue 3 + Vite + TypeScript | 设置页、来源授权弹窗、任务日志、预览窗口 |
 | 原生打印项渲染 | Skia（skia-safe，含 SkParagraph） | 中文排版、断行、字体回退成熟；备选 krilla + parley |
 | HTML 转 PDF | 隐藏的 Tauri WebView 窗口，按平台调原生接口 | 见第 4 节 |
-| Windows 出纸 | PDFium 渲染到打印机 DC | 与 Chrome 相同路径，保持矢量和文字输出 |
+| Windows 出纸 | PDFium 渲染到打印机 DC | 与 Chrome 相同路径，保持矢量输出；文字以字形轮廓（矢量路径）送到打印机，不是打印机字体（见 [windows-printing.md](./findings/windows-printing.md)） |
 | macOS/Linux 出纸 | CUPS/IPP 直接提交 PDF | 系统原生支持 |
 | 打印机枚举 | Windows 用 `windows` crate；macOS/Linux 走 CUPS/IPP | |
 | RAW 直通 | Windows 用 RAW 数据类型；macOS/Linux 用 CUPS raw 队列 | |
