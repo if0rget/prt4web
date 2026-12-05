@@ -437,12 +437,13 @@ fn custom_size_is_not_scaled() {
     assert_eq!(sizes.len(), 1);
     assert_size_mm(sizes[0], choice.paper_mm);
     assert_bbox(black_bbox_mm(&out.bytes, 0), (10.0, 10.0, 20.0, 20.0));
-    // Microsoft Print to PDF 不接受自定义纸张，退回 A4：这件事必须报告出来，不能悄悄地“成功”。
+    // Microsoft Print to PDF 不接受自定义纸张，退回它的默认纸张（开发机上是 A4，CI 的美国区域 runner 上可能是 Letter）：
+    // 这件事必须报告出来，不能悄悄地“成功”。
     assert!(!choice.custom_size_accepted, "这台虚拟打印机预期不接受 100x150mm");
-    assert_size_mm(choice.paper_mm, (210.0, 297.0));
     let warning = out.warning.as_deref().expect("纸张与请求不同，应有提示");
     assert!(warning.contains("100.0×150.0 mm"), "{warning}");
-    assert!(warning.contains("210.0×297.0 mm"), "{warning}");
+    let used = format!("{:.1}×{:.1} mm", choice.paper_mm.0, choice.paper_mm.1);
+    assert!(warning.contains(&used), "提示里应有实际纸张 {used}：{warning}");
     assert!(warning.contains("1:1"), "{warning}");
 }
 
