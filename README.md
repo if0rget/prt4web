@@ -98,6 +98,21 @@ cargo test -p prt-print -- --ignored --nocapture
 pnpm --filter agent tauri build --debug --no-bundle && scripts/ci-e2e.sh
 ```
 
+**在 WSL 里构建 Windows 版本**
+
+在 Windows 11 + WSL2 上开发时，`scripts/win.sh` 会把仓库同步到 `C:\dev\prt4web`，再在那里用 Windows 工具链执行命令：
+
+```bash
+scripts/win.sh cargo test --workspace            # 同步后在 Windows 上跑测试
+scripts/win.sh pnpm install --frozen-lockfile
+scripts/win.sh --no-sync cargo test -p prt-core  # 跳过同步（刚同步过时更快）
+```
+
+- 需要先在 Windows 上装好 Rust（MSVC）、Visual Studio Build Tools（C++）、Node.js 和 pnpm，并在 WSL 里装 `rsync`。
+- 同步目录可用环境变量 `PRT4WEB_WIN_DIR` 修改（WSL 路径，默认 `/mnt/c/dev/prt4web`）；`target/`、`node_modules/` 等不会同步，也不会被删除。
+- 命令的退出码即脚本的退出码；不在 WSL 里（没有 `cmd.exe`）时退出码为 2。
+- 涉及真实打印的测试只能打到 `Microsoft Print to PDF` 并指定输出文件，不要对默认打印机出纸。
+
 ## 文档
 
 - [技术选型方案](docs/tech-selection.md)
