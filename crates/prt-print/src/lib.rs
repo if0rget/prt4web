@@ -4,6 +4,8 @@
 pub mod cups;
 pub mod runner;
 pub mod unsupported;
+#[cfg(windows)]
+pub mod windows;
 
 use serde::Serialize;
 use std::fmt;
@@ -12,6 +14,8 @@ use std::fmt;
 pub use cups::CupsBackend;
 pub use runner::{CommandRunner, Output, SystemRunner};
 pub use unsupported::UnsupportedBackend;
+#[cfg(windows)]
+pub use windows::WindowsBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +66,12 @@ pub fn default_backend() -> Box<dyn PrintBackend> {
     Box::new(CupsBackend::new(Box::new(SystemRunner)))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn default_backend() -> Box<dyn PrintBackend> {
+    Box::new(WindowsBackend::new())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn default_backend() -> Box<dyn PrintBackend> {
     Box::new(UnsupportedBackend)
 }
