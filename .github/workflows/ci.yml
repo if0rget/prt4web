@@ -132,8 +132,6 @@ jobs:
         shell: pwsh
         run: |
           Get-Printer | Format-Table Name, DriverName, PortName -AutoSize
-          $names = (Get-Printer | ForEach-Object { $_.Name + '/' + $_.DriverName + '/' + $_.PortName }) -join '%0A'
-          Write-Host "::notice title=printers on the runner::$names"
 
       - name: Ensure Microsoft Print to PDF exists
         if: matrix.name == 'windows' && !cancelled()
@@ -151,16 +149,7 @@ jobs:
 
       - name: Windows print-to-PDF integration test
         if: matrix.name == 'windows' && !cancelled()
-        shell: pwsh
-        run: |
-          # 日志读不到时靠注释看结果：把输出末尾作为注释抛出。
-          $out = cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture 2>&1 | ForEach-Object { "$_" }
-          $code = $LASTEXITCODE
-          $out | Out-Host
-          $interesting = $out | Where-Object { $_ -match 'panicked|assert|left|right|输出页|---- |纸|paper|custom|驱动' }
-          $tail = (($interesting | Select-Object -First 60) -join '%0A')
-          if ($code -ne 0) { Write-Host "::error title=print-to-pdf exit $code::$tail" }
-          exit $code
+        run: cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture
 
       - name: Windows prt-print ignored unit tests
         if: matrix.name == 'windows' && !cancelled()

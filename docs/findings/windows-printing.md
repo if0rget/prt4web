@@ -104,3 +104,17 @@ scripts/win.sh cargo test -p prt-print --lib -- --include-ignored --nocapture
 ```
 
 需要先 `pnpm fetch:pdfium`。测试只打到 `Microsoft Print to PDF`，输出到临时目录；每个测试打印前都断言解析出的打印机名正是它。测试文件内用互斥锁串行，不依赖 `--test-threads=1`。输出文件最多等 30 秒；超时时只取消我们自己的任务号（`SetJobW` + `JOB_CONTROL_DELETE`），不清空队列。
+
+## CI 覆盖什么
+
+GitHub Actions 的 `windows-latest` 运行机上自带 `Microsoft Print to PDF`（“列出打印机”步骤能看到；“确认 Microsoft Print to PDF 存在”步骤在它缺失时会尝试启用，仍没有则让任务失败，不会跳过）。Windows 任务因此在 CI 里真实跑：
+
+- `windows_spooler`、`windows_print_to_pdf`（`--ignored`）和 prt-print 的两个 `#[ignore]` 库测试：真实 winspool/GDI + PDFium，只打到 `Microsoft Print to PDF`，输出到临时文件；
+- 调试版 Agent + `scripts/ci-e2e.ps1`：启动 Agent，经 WebView2 把中文 HTML 和模板预览成 PDF 并检查纸张尺寸，再 `GET /v1/printers`；脚本不提交任何打印任务；
+- NSIS 安装包静默安装到临时目录，检查 `pdfium.dll` 在安装目录里，再卸载。
+
+CI 不覆盖：真实物理打印机出纸、托盘/授权弹窗/设置页、开机自启、SmartScreen。
+
+### CI 暴露的问题：默认纸张不是 A4
+
+运行机是美国区域，`Microsoft Print to PDF` 的默认纸张是 Letter（215.9×279.4 mm）。驱动不接受自定义纸张（见上文规则 2），退回默认纸张，于是请求 A4 时输出的是 Letter 页，`a4_template_prints_one_page_at_a4` 和 `landscape_a4_prints_landscape` 失败。开发机是中文区域，默认就是 A4，所以之前没发现。修复：请求尺寸是 A4（210×297 mm，容差 0.5 mm，不分方向）时用标准纸张编号 `DMPAPER_A4`，不依赖默认值。其他非自定义的标准纸张（Letter、A5 等）仍走自定义纸张路径，在驱动不接受时会退回默认纸张；这条已知限制仍然存在。

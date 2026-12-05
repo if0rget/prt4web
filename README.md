@@ -90,6 +90,16 @@ cargo test --workspace            # Rust（需要中文字体 fonts-noto-cjk）
 pnpm --filter @prt4web/sdk test   # SDK
 ```
 
+Windows 上的对应检查（CI 的 Windows 任务里也会跑）：
+
+```powershell
+# 只打到 Microsoft Print to PDF，输出到临时文件；脚本不提交任何打印任务
+cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture
+pnpm --filter agent tauri build --debug --no-bundle; scripts\ci-e2e.ps1
+```
+
+CI 在 Windows 上覆盖 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML/模板预览端到端和安装包里的 `pdfium.dll`；**不覆盖真实物理打印机出纸**，也不覆盖托盘、授权弹窗和设置页。
+
 需要真实环境的两项检查（CI 的 Ubuntu 任务里也会跑）：
 
 ```bash
