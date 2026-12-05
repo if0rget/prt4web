@@ -123,16 +123,28 @@ impl Drop for PrinterDc {
     }
 }
 
-/// 把字节形式的 DEVMODE 复制到按 8 字节对齐的缓冲区里，并检查长度。
+/// 把字节形式的 DEVMODE 复制到按 8 字节对齐的缓冲区里，并检查长度：缓冲区至少是一个 `DEVMODEW`
+/// （我们按完整结构读写），并且装得下它自己声明的 `dmSize + dmDriverExtra`（GDI 和驱动按这个长度读）。
+/// 不要求 `dmSize >= size_of::<DEVMODEW>()`：老版本结构的 `dmSize` 更小，是合法的，
+/// 而我们读写的范围已由前一条保证在缓冲区内。
 pub(crate) fn aligned(devmode: &[u8]) -> Result<Vec<u64>, PrintError> {
+    let invalid = || PrintError::Spooler("打印设置（DEVMODE）无效".into());
     if devmode.len() < std::mem::size_of::<DEVMODEW>() {
-        return Err(PrintError::Spooler("打印设置（DEVMODE）无效".into()));
+        return Err(invalid());
     }
     let mut buf = vec![0u64; devmode.len().div_ceil(8)];
     // SAFETY: buf 至少有 devmode.len() 字节；两块内存不重叠。
     unsafe {
         std::ptr::copy_nonoverlapping(devmode.as_ptr(), buf.as_mut_ptr().cast::<u8>(), devmode.len())
     };
+    // SAFETY: buf 对齐且至少一个 DEVMODEW 大小；只读两个整数字段。
+    let (size, extra) = unsafe {
+        let dm = &*buf.as_ptr().cast::<DEVMODEW>();
+        (usize::from(dm.dmSize), usize::from(dm.dmDriverExtra))
+    };
+    if size + extra > devmode.len() {
+        return Err(invalid());
+    }
     Ok(buf)
 }
 
@@ -192,5 +204,41 @@ impl Page<'_> {
             return Err(last_error("无法结束这一页（EndPage）"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DM: usize = std::mem::size_of::<DEVMODEW>();
+
+    /// 一份全零的 DEVMODE 字节，长度 `len`，头部写入 `dmSize` / `dmDriverExtra`。
+    fn devmode_bytes(len: usize, dm_size: u16, driver_extra: u16) -> Vec<u8> {
+        let dm = DEVMODEW { dmSize: dm_size, dmDriverExtra: driver_extra, ..Default::default() };
+        let mut bytes = vec![0u8; len.max(DM)];
+        // SAFETY: bytes 至少 DM 字节；DEVMODEW 是普通数据。
+        unsafe { std::ptr::copy_nonoverlapping((&dm as *const DEVMODEW).cast::<u8>(), bytes.as_mut_ptr(), DM) };
+        bytes.truncate(len);
+        bytes
+    }
+
+    #[test]
+    fn accepts_devmode_whose_declared_size_fits() {
+        assert!(aligned(&devmode_bytes(DM, DM as u16, 0)).is_ok());
+        assert!(aligned(&devmode_bytes(DM + 64, DM as u16, 64)).is_ok());
+    }
+
+    #[test]
+    fn rejects_buffer_shorter_than_devmodew() {
+        assert!(aligned(&devmode_bytes(DM - 1, DM as u16, 0)).is_err());
+    }
+
+    /// dmSize + dmDriverExtra 超出缓冲区：交给 GDI 或驱动会越界读，必须拒绝。
+    #[test]
+    fn rejects_devmode_whose_driver_extra_overruns_the_buffer() {
+        assert!(aligned(&devmode_bytes(DM, DM as u16, 16)).is_err());
+        assert!(aligned(&devmode_bytes(DM + 8, DM as u16, 16)).is_err());
+        assert!(aligned(&devmode_bytes(DM, DM as u16 + 1, 0)).is_err());
     }
 }

@@ -70,17 +70,19 @@ pub fn lock() -> LockGuard {
     }
 }
 
+/// PDFium 在 Windows 上的导出函数用 `FPDF_CALLCONV`（32 位是 `__stdcall`），所以写成 `extern "system"`：
+/// 在 x64 上它与 `extern "C"` 相同，在其他 Windows 目标上也不会悄悄用错调用约定。
 struct Fns {
-    init_library: unsafe extern "C" fn(),
-    load_mem_document: unsafe extern "C" fn(*const c_void, c_int, *const c_char) -> Handle,
-    get_page_count: unsafe extern "C" fn(Handle) -> c_int,
-    load_page: unsafe extern "C" fn(Handle, c_int) -> Handle,
-    get_page_width: unsafe extern "C" fn(Handle) -> f32,
-    get_page_height: unsafe extern "C" fn(Handle) -> f32,
-    render_page: unsafe extern "C" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
-    close_page: unsafe extern "C" fn(Handle),
-    close_document: unsafe extern "C" fn(Handle),
-    get_last_error: unsafe extern "C" fn() -> c_ulong,
+    init_library: unsafe extern "system" fn(),
+    load_mem_document: unsafe extern "system" fn(*const c_void, c_int, *const c_char) -> Handle,
+    get_page_count: unsafe extern "system" fn(Handle) -> c_int,
+    load_page: unsafe extern "system" fn(Handle, c_int) -> Handle,
+    get_page_width: unsafe extern "system" fn(Handle) -> f32,
+    get_page_height: unsafe extern "system" fn(Handle) -> f32,
+    render_page: unsafe extern "system" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
+    close_page: unsafe extern "system" fn(Handle),
+    close_document: unsafe extern "system" fn(Handle),
+    get_last_error: unsafe extern "system" fn() -> c_ulong,
 }
 
 pub struct Library {
@@ -300,18 +302,37 @@ fn default_dir() -> Result<PathBuf, PrintError> {
 }
 
 /// 进程内只加载一次的共享实例（成功或失败的结果都缓存）。
+/// 失败也被缓存，所以错误信息里写明恢复 dll 之后要重启 Agent。
 pub fn shared() -> Result<&'static Library, PrintError> {
     static SHARED: OnceLock<Result<Library, PrintError>> = OnceLock::new();
     SHARED
-        .get_or_init(|| default_dir().and_then(|d| Library::load(&d)))
+        .get_or_init(|| default_dir().and_then(|d| Library::load(&d)).map_err(with_restart_hint))
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// 给缓存的加载失败加上“需要重启”的提示。
+fn with_restart_hint(e: PrintError) -> PrintError {
+    const HINT: &str = "（加载结果在本次运行期间不会重试：恢复 pdfium.dll 后请重启 Agent）";
+    match e {
+        PrintError::Spooler(m) => PrintError::Spooler(format!("{m}{HINT}")),
+        PrintError::Io(m) => PrintError::Io(format!("{m}{HINT}")),
+        other => other,
+    }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn cached_load_failure_says_to_restart() {
+        let e = with_restart_hint(PrintError::Spooler("找不到 pdfium.dll".into()));
+        let PrintError::Spooler(m) = e else { panic!("类型变了：{e:?}") };
+        assert!(m.starts_with("找不到 pdfium.dll"), "{m}");
+        assert!(m.contains("重启 Agent"), "{m}");
+    }
 
     fn vendor_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium/win-x64")

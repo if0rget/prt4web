@@ -6,6 +6,11 @@ pub mod html2pdf;
 pub mod paths;
 pub mod tls_store;
 
+/// 构建脚本的 TAURI_CONFIG 补丁，在这里编译只为跑它的单元测试。
+#[cfg(test)]
+#[path = "../build_config.rs"]
+mod build_config;
+
 use authorizer::{DialogAuthorizer, PendingAuthorizations};
 use commands::{HttpsService, ServerPort};
 use html2pdf::WebviewHtmlRenderer;

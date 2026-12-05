@@ -36,20 +36,12 @@ fn copy_pdfium() {
     }
 }
 
-/// 在已有的 TAURI_CONFIG（JSON 合并补丁，可能没有设置）上加上 `bundle.resources = null`。
-fn without_resources(existing: Option<&str>) -> Result<String, String> {
-    use serde_json::{json, Value};
-    let mut config = match existing.map(str::trim).filter(|s| !s.is_empty()) {
-        None => json!({}),
-        Some(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string())?,
-    };
-    let root = config.as_object_mut().ok_or("不是对象")?;
-    let bundle = root.entry("bundle").or_insert_with(|| json!({}));
-    bundle.as_object_mut().ok_or("bundle 不是对象")?.insert("resources".into(), Value::Null);
-    Ok(config.to_string())
-}
+#[path = "build_config.rs"]
+mod build_config;
+use build_config::without_resources;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build_config.rs");
     copy_pdfium();
     // 声明应用自己的命令，生成 allow-<命令> 权限；未在 capabilities 里授予的窗口无法调用。
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
