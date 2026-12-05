@@ -6,6 +6,8 @@ use prt_core::HtmlPage;
 use tauri::{AppHandle, Builder, Wry};
 
 #[cfg(target_os = "linux")]
+mod common;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
