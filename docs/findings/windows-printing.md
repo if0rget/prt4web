@@ -1,0 +1,97 @@
+# Windows 上用 PDFium 把 PDF 打到打印机：验证结论
+
+验证日期：2026-12-05
+环境：Windows 11 家庭版 26300（`ver`：10.0.26300.10075），rustc 1.100.1，windows crate 0.62.2，PDFium（bblanchon/pdfium-binaries，`vendor/pdfium/win-x64/VERSION`：160.0.8193.0）。
+打印机：只用了 `Microsoft Print to PDF`（驱动 `Microsoft Print To PDF`，端口 `PORTPROMPT:`），通过 `DOCINFOW.lpszOutput` 输出到临时目录。**没有在任何真实打印机上打印过。**
+
+## 结论
+
+**可行，但只在虚拟打印机上证明过。** 用 PDFium 的 `FPDF_RenderPage`（带 `FPDF_PRINTING | FPDF_ANNOT`）把 PDF 页面直接画到打印机 DC，在 `Microsoft Print to PDF` 上：纸张、方向、页数、份数都对，黑色方块的位置误差 ≤ 0.1 mm（测量分辨率 0.1 mm），没有缩放，没有转成位图，50 次打印后 GDI 对象数不变。
+
+两点与原计划不同，需要知道：
+
+1. **文字被画成字形轮廓（矢量路径），不是 PDF 文字。** 输出里没有字体资源，也没有位图。见下文“文字是轮廓”。
+2. **`Microsoft Print to PDF` 不接受自定义纸张。** 请求 100×150 mm 时驱动给的是 A4（210×297 mm），我们按规则 1:1 从左上角画，内容没有缩放。
+
+## 采用的做法
+
+1. 先解析打印机名（`spooler::resolve`）；未知打印机在这里失败，不创建任何 GDI 对象（测试里比较了 `GetGuiResources` 前后一致）。
+2. 加载 PDFium，读出页数和每页尺寸。PDF 无效时返回 `Io` 错误，不产生打印任务。
+3. `spooler::devmode_for`：`OpenPrinterW` → `DocumentPropertiesW` 取默认 DEVMODE → 设 `DMPAPER_USER`、`dmPaperWidth`=短边、`dmPaperLength`=长边（0.1 mm）、`dmOrientation`（宽 > 高为横向）、`dmCopies`（1–999，>1 时 `DMCOLLATE_TRUE`）→ `DocumentPropertiesW(DM_IN_BUFFER | DM_OUT_BUFFER)` 让驱动校正（不弹界面）。
+   - 实际纸张不靠解读 `dmPaperSize/Width/Length`（各家驱动写法不同），而是用校正后的 DEVMODE 建一个信息上下文（`CreateICW`，不产生任务），读 `PHYSICALWIDTH/HEIGHT` 和 `LOGPIXELSX/Y` 换算成 mm；与请求相差超过 0.5 mm 记为 `custom_size_accepted = false`，沿用驱动的纸张，不报错。
+   - 校正后 `dmCopies` 不等于请求时，把 DEVMODE 里的份数改成 1，由我们把整份文档重复画 `copies` 遍。
+4. `CreateDCW` → `StartDocW`（返回的任务号就是 `print_pdf` 的返回值）→ 每页 `StartPage` → 渲染 → `EndPage` → `EndDoc`。DC、文档、页面都是 RAII 守卫（`windows/gdi.rs`）：文档没有 `finish()` 就被丢弃时 `AbortDoc`。
+5. 位置：页面矩形 = 起点 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`，宽高 `round(pt / 72 × LOGPIXELSX/Y)`（`crate::placement`，纯函数，三个平台都跑单元测试，覆盖非零偏移和 X/Y 不同的 DPI）。不缩放到纸张，也不缩放到可打印区域；页面比纸大时超出部分被裁掉。
+6. PDFium 锁只在画每一页时持有，每页重新从内存打开一次文档。理由：`StartPage` / `EndPage` / `EndDoc` 会走后台打印服务和驱动，可能很慢（实测 `EndDoc` 在 `Microsoft Print to PDF` 上 0.5–0.9 s），持锁跨越整份文档会让其他 PDFium 用户（如预览）一起等。代价是每页多一次文档解析（只读交叉引用表）。
+
+### 取整误差
+
+`FPDF_RenderPage` 只接受整数像素。起点是驱动给的整数偏移，没有误差；宽高四舍五入，误差不超过半个像素，等效于整页最多 0.5 像素的伸缩：
+
+| 分辨率 | 半个像素 |
+| --- | --- |
+| 203 dpi（常见热敏机） | 0.063 mm |
+| 300 dpi | 0.042 mm |
+| 600 dpi（`Microsoft Print to PDF`） | 0.021 mm |
+
+## 实测结果（`Microsoft Print to PDF`，600×600 dpi，物理偏移 0,0）
+
+| 测试 | 结果 |
+| --- | --- |
+| A4 单页（中文文字 + 二维码） | 输出 1 页，210.02×297.01 mm |
+| 文字 | 输出里 **0 个字体、0 张图片**；内容流只有路径和填充（`m` 174、`l` 652、`c` 292、`h` 174、`f` 23、`f*` 21、`rg` 44、`cm` 24）；整页 7500 字节。输入里是两个嵌入的 Type0 字体（Segoe UI、Microsoft YaHei UI 子集） |
+| 位置：(20, 30) mm 处 40×10 mm 黑块 | 输出栅格化（10 像素/mm）后包围盒左 19.90、上 29.90、宽 40.10、高 10.10 mm（输入同法测得 20.00/30.00/40.00/10.00） |
+| 横向 A4（297×210） | 输出 297.01×210.02 mm，宽 > 高；黑块 19.90/29.90/40.10/10.10 mm |
+| 自定义 100×150 mm | `custom_size_accepted = false`，驱动给 A4（4961×7016 像素 = 210.0×297.0 mm）；输出 A4 页，(10,10) 处 20×20 mm 方块测得左 10.00、上 10.00、宽 20.10、高 20.10 mm，**没有缩放** |
+| 三页 | 输出 3 页，各页方块分别在 y = 19.90 / 69.90 / 119.90 mm（期望 20/70/120），页序正确 |
+| 两份 | 驱动接受 `dmCopies = 2`（`copies_by_driver = true`），输出 2 页 |
+| 未知打印机 | `PrinterNotFound`，GDI 对象数不变，无输出文件 |
+| 无效 PDF | `Io("不是可用的 PDF：文件格式不对或已损坏（PDFium 错误码 3）")`，在开始任务之前失败，无输出文件 |
+| StartDoc 之后失败（测试钩子在第 2 页开始前注入错误） | 返回该错误；`AbortDoc` 后任务在约 0.4 s 内从队列消失（`GetJobW` 查不到），3 s 后仍无输出文件 |
+| GDI 句柄 | 预热一次后连续打印 50 次：GDI 对象 8 → 8（之后 10 遍里也都是 0 增量，50 次用时 62–71 s） |
+| 单次耗时 | 解析打印机约 20–40 ms；`devmode_for` 约 140–550 ms（首次慢）；建 DC 约 70–100 ms；`StartDocW` 约 220 ms；画页约 35–55 ms；`EndDoc` 约 0.55–0.9 s。`EndDoc` 返回后输出文件已经写好 |
+| 连续 10 遍完整测试 | 10/10 全部通过（每遍 10 个测试，78–88 s）；每遍的 `no_gdi_handle_leak` 前后 GDI 对象都相同（8→8 或 9→9），各次测量的位置数值完全一致 |
+
+黑块包围盒比输入大 0.1 mm（每边 0.05 mm 左右）：输出经过 600 dpi 的 GDI 路径再被栅格化，边缘的抗锯齿像素被阈值算进去了，属于测量误差量级，远小于 1 mm 的要求。
+
+### 文字是轮廓
+
+PDFium 往打印机 DC 画文字时默认把字形转成路径（只有调用实验性的 `FPDF_SetPrintTextWithGDI` 并且系统里装有同名字体时才会用 GDI 文字；我们的 PDF 用的是嵌入的子集字体，系统里一般没有）。结果：
+
+- 好处：与字体是否安装无关，打印结果与预览一致；仍是矢量，在任何分辨率下边缘都由打印机按自己的分辨率栅格化，不会像先转位图那样发虚。
+- 代价：输出不能选中/搜索文字（对纸质打印无影响）；文字很多的页面，打印数据比真正的文字大。打印机自带字体、驱动的“字体替换”等功能用不上。
+- 测试 `output_keeps_text_as_text` 因此改为断言：没有位图（XObject 图片和内嵌图片都为 0）、有矢量填充、文字区域确实画出了内容；同时打印字体数量。
+
+## 没有验证的（重要）
+
+本机只用了 `Microsoft Print to PDF` 这一台虚拟打印机，以下全部**没有验证过**：
+
+- **任何真实打印机。** 没有打过一张纸。
+- **文字清晰度**：轮廓文字在激光机、热敏机上的实际效果，尤其是小字号（6–8 pt）中文在 203 dpi 热敏机上。
+- **不可打印边距的校正**：`Microsoft Print to PDF` 的 `PHYSICALOFFSETX/Y` 都是 0，所以“起点移到 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`”这一步在真机上是否让内容正好落在纸张物理左上角，只有纯函数单元测试，没有实物证明。被不可打印边距裁掉的内容是否符合预期也没看过。
+- **自定义纸张**：热敏标签机通常接受自定义纸张（或有 100×150 等预设），但驱动是否接受 `DMPAPER_USER`、是否会自动旋转、是否有自己的“缩放到纸张”选项覆盖我们的设置，都没验证。
+- **驱动处理份数**：只看到 `Microsoft Print to PDF` 接受 `dmCopies`。驱动声称接受份数却实际只出一份的情况我们发现不了；份数不接受时由我们重复画的分支没有在真机上走过（会走到哪个分支只看驱动校正结果）。
+- **脱机、缺纸、卡纸、网络打印机断开**：`StartDocW` 通常仍成功（任务进入队列），返回任务号；没有实测。
+- **`print_pdf` 不带输出文件的路径**：对 `Microsoft Print to PDF` 这类端口为 `PORTPROMPT:` 的打印机会弹系统保存对话框（系统行为，不拦截）；为了不在桌面上弹窗，这条路径没有在任何打印机上跑过，只有“未知打印机被拒绝”在创建 DC 之前就返回。
+- **非 600 dpi、X/Y 分辨率不同的设备**：只在纯函数测试里覆盖。
+- **很大的文档**（上百页、大图）的耗时和内存。
+
+### 留给人工的验证步骤
+
+准备一台激光打印机和一台热敏标签打印机（203 dpi），各执行：
+
+1. 打印 A4（激光）或 100×150 mm（热敏）测试模板：模板里在 (10, 10) mm 和 (20, 30) mm 处各画一个黑色实心矩形，四角各画一条到纸边的细线，并有 6 pt、8 pt、12 pt 的中英文文字和一个二维码、一个 Code128 条码。
+2. 用尺子量黑块左上角到纸张左边、上边的距离，应在 1 mm 以内；量黑块尺寸，应在 0.5 mm 以内（不缩放）。
+3. 看四角细线被裁掉多少，记录驱动报告的 `PHYSICALOFFSETX/Y`（可在测试里打印 `PrinterDc::geometry()`），确认裁掉的宽度与之相符。
+4. 用手机扫二维码和条码；看 6 pt 中文是否可辨认。
+5. 热敏机上记录 `custom_size_accepted` 和实际纸张；如果驱动不接受，记录它给出的纸张，以及内容是否仍从左上角 1:1 开始。
+6. 打 3 份，确认出纸 3 张；脱机状态下提交一次，确认返回任务号并在恢复后出纸。
+
+## 测试怎么跑
+
+```
+scripts/win.sh cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture
+scripts/win.sh cargo test -p prt-print --lib -- --ignored --nocapture failure_after_start_doc
+```
+
+需要先 `pnpm fetch:pdfium`。测试只打到 `Microsoft Print to PDF`，输出到临时目录；每个测试打印前都断言解析出的打印机名正是它。测试文件内用互斥锁串行，不依赖 `--test-threads=1`。输出文件最多等 30 秒；超时时只取消我们自己的任务号（`SetJobW` + `JOB_CONTROL_DELETE`），不清空队列。

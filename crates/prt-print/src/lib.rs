@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod cups;
+pub mod placement;
 pub mod runner;
 pub mod unsupported;
 #[cfg(windows)]

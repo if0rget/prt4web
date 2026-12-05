@@ -1,12 +1,22 @@
-//! 枚举本机和已连接的网络打印机（只读，不打开任何打印机）。
+//! 枚举本机和已连接的网络打印机，解析打印机名，按打印选项准备 DEVMODE。
 
-use crate::{PrintError, Printer};
+use super::gdi::{self, wide};
+use crate::placement::px_to_mm;
+use crate::{PrintError, PrintOptions, Printer};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER};
-use windows::Win32::Graphics::Printing::{
-    EnumPrintersW, GetDefaultPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
-    PRINTER_INFO_4W,
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, DMCOLLATE_TRUE, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_USER, DM_COLLATE,
+    DM_COPIES, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
+    DM_PAPERWIDTH,
 };
+use windows::Win32::Graphics::Printing::{
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
+    PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
+};
+
+/// `DocumentPropertiesW` 成功时的返回值。
+const IDOK: i32 = 1;
 
 /// 打印机列表在两次调用之间可能变化，缓冲区不够时最多重试的次数。
 const MAX_ATTEMPTS: usize = 5;
@@ -132,4 +142,134 @@ pub fn resolve(name: Option<&str>) -> Result<String, PrintError> {
                 .ok_or_else(|| PrintError::PrinterNotFound(n.to_string()))
         }
     }
+}
+
+/// 打开的打印机句柄，drop 时 `ClosePrinter`。
+struct PrinterHandle(PRINTER_HANDLE);
+
+impl PrinterHandle {
+    fn open(name: &[u16], shown: &str) -> Result<PrinterHandle, PrintError> {
+        let mut h = PRINTER_HANDLE::default();
+        // SAFETY: name 以 NUL 结尾；h 是有效的输出指针；不传 PRINTER_DEFAULTS（只需读取设置的权限）。
+        unsafe { OpenPrinterW(PCWSTR(name.as_ptr()), &mut h, None) }
+            .map_err(|e| spooler_err(&format!("无法打开打印机“{shown}”"), &e))?;
+        Ok(PrinterHandle(h))
+    }
+}
+
+impl Drop for PrinterHandle {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由 OpenPrinterW 打开，只关闭一次。
+        let _ = unsafe { ClosePrinter(self.0) };
+    }
+}
+
+/// 驱动校正后的打印设置。
+#[derive(Debug, Clone)]
+pub struct PaperChoice {
+    /// 完整的 DEVMODEW（含驱动私有部分），直接用于创建 DC。
+    pub devmode: Vec<u8>,
+    /// 驱动接受了请求的纸张大小（校正后与请求相差不超过 0.5mm）。不接受时沿用驱动给出的纸张，不报错。
+    pub custom_size_accepted: bool,
+    /// 实际纸张的宽高（mm，已按方向；从信息上下文的 `PHYSICALWIDTH/HEIGHT` 量出）。
+    pub paper_mm: (f32, f32),
+    /// 驱动自己处理份数（校正后 `dmCopies` 等于请求）。否则 `devmode` 里的份数已改成 1，由调用者重复画。
+    pub copies_by_driver: bool,
+}
+
+/// 份数的有效范围，与 CUPS 后端一致。
+pub(crate) fn clamp_copies(copies: u32) -> u32 {
+    copies.clamp(1, 999)
+}
+
+/// mm 换成 DEVMODE 的 0.1mm 单位。
+fn tenth_mm(mm: f32) -> i16 {
+    (mm * 10.0).round().clamp(1.0, f32::from(i16::MAX)) as i16
+}
+
+/// 取打印机默认设置，按 `opts` 设自定义纸张、方向和份数，交驱动校正（不弹任何界面）。
+pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, PrintError> {
+    let (w, h) = (opts.page_width_mm, opts.page_height_mm);
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return Err(PrintError::Spooler(format!("纸张尺寸无效：{w}x{h}mm")));
+    }
+    let copies = clamp_copies(opts.copies);
+    let name = wide(printer);
+    let handle = PrinterHandle::open(&name, printer)?;
+
+    // SAFETY: 只查询 DEVMODE 所需的字节数。
+    let size = unsafe { DocumentPropertiesW(None, handle.0, PCWSTR(name.as_ptr()), None, None, 0) };
+    let size = usize::try_from(size).unwrap_or(0);
+    if size < std::mem::size_of::<DEVMODEW>() {
+        return Err(PrintError::Spooler(format!("无法读取打印机“{printer}”的默认设置")));
+    }
+    // u64 存储保证 DEVMODEW 的对齐。
+    let mut input = vec![0u64; size.div_ceil(8)];
+    let mut output = vec![0u64; size.div_ceil(8)];
+    let pin = input.as_mut_ptr().cast::<DEVMODEW>();
+    let pout = output.as_mut_ptr().cast::<DEVMODEW>();
+
+    // SAFETY: pin 指向至少 size 字节、对齐的可写缓冲区。
+    let r = unsafe {
+        DocumentPropertiesW(None, handle.0, PCWSTR(name.as_ptr()), Some(pin), None, DM_OUT_BUFFER.0)
+    };
+    if r != IDOK {
+        return Err(PrintError::Spooler(format!("无法读取打印机“{printer}”的默认设置")));
+    }
+    // SAFETY: 驱动刚写入了完整的 DEVMODEW；union 里打印机用的是 Anonymous1 这一组字段。
+    unsafe {
+        let dm = &mut *pin;
+        dm.dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH | DM_ORIENTATION | DM_COPIES;
+        let p = &mut dm.Anonymous1.Anonymous1;
+        p.dmPaperSize = DMPAPER_USER as i16;
+        // 宽取短边、长取长边，方向另由 dmOrientation 表示。
+        p.dmPaperWidth = tenth_mm(w.min(h));
+        p.dmPaperLength = tenth_mm(w.max(h));
+        p.dmOrientation = if w > h { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT } as i16;
+        p.dmCopies = copies as i16;
+        if copies > 1 {
+            dm.dmFields |= DM_COLLATE;
+            dm.dmCollate = DMCOLLATE_TRUE;
+        }
+    }
+    // SAFETY: 两个缓冲区都至少 size 字节且对齐；不传 DM_IN_PROMPT，不弹界面。
+    let r = unsafe {
+        DocumentPropertiesW(
+            None,
+            handle.0,
+            PCWSTR(name.as_ptr()),
+            Some(pout),
+            Some(pin),
+            (DM_IN_BUFFER | DM_OUT_BUFFER).0,
+        )
+    };
+    if r != IDOK {
+        return Err(PrintError::Spooler(format!("打印机“{printer}”不接受这些打印设置")));
+    }
+    drop(handle);
+
+    // SAFETY: 驱动刚写入了校正后的完整 DEVMODEW。
+    let copies_by_driver = unsafe {
+        let dm = &mut *pout;
+        let p = &mut dm.Anonymous1.Anonymous1;
+        let kept = dm.dmFields.contains(DM_COPIES) && i64::from(p.dmCopies) == i64::from(copies);
+        if !kept {
+            // 由我们重复画，驱动只出一份。
+            p.dmCopies = 1;
+        }
+        kept
+    };
+
+    let mut devmode = vec![0u8; size];
+    // SAFETY: output 至少 size 字节。
+    unsafe { std::ptr::copy_nonoverlapping(output.as_ptr().cast::<u8>(), devmode.as_mut_ptr(), size) };
+
+    // 用信息上下文量出驱动实际给的纸张，不去解释各家驱动对 dmPaperSize/Width/Length 的不同写法。
+    let ic = gdi::PrinterDc::info(printer, &devmode)?;
+    let g = ic.geometry()?;
+    let (pw, ph) = ic.paper_px();
+    let paper_mm = (px_to_mm(pw, g.dpi_x), px_to_mm(ph, g.dpi_y));
+    let custom_size_accepted = (paper_mm.0 - w).abs() <= 0.5 && (paper_mm.1 - h).abs() <= 0.5;
+
+    Ok(PaperChoice { devmode, custom_size_accepted, paper_mm, copies_by_driver })
 }

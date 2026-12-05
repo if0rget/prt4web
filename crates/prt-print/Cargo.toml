@@ -9,6 +9,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 
 [dev-dependencies]
+lopdf = "0.47.0"
 pdfinfo = { path = "../../tools/pdfinfo" }
 prt-core = { path = "../prt-core" }
 prt-render = { path = "../prt-render" }
@@ -16,4 +17,7 @@ serde_json = "1.0.154"
 
 [target."cfg(windows)".dependencies]
 libloading = "0.9.1"
-windows = { version = "0.62.2", features = ["Win32_Graphics_Printing", "Win32_Foundation"] }
+windows = { version = "0.62.2", features = ["Win32_Graphics_Printing", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
+
+[target."cfg(windows)".dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Graphics_Printing", "Win32_Foundation", "Win32_System_Threading"] }
