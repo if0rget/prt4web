@@ -2,7 +2,13 @@
 
 开源的 Web 打印方案：网页通过 JS SDK 调用本机常驻的打印服务，实现静默打印、精确套打、模板设计和小票标签打印。定位类似 Lodop / C-Lodop，支持 Windows、macOS 和 Linux。
 
-> **项目状态：开发中。** M1-a（Linux 链路：SDK、托盘 Agent、模板与 HTML 渲染成 PDF、CUPS 打印）和 M1-b（Windows 链路：WebView2 渲染 HTML、PDFium + GDI 打到打印机、NSIS 安装包）已实现。目前验证到的程度：Linux 上 CI（Ubuntu）用 cups-pdf 虚拟打印机走通了模板 PDF 交给 CUPS 出文件的后端链路，并在 `zh_CN.UTF-8` 下把中文 HTML 渲染成 PDF。Windows 上在一台 Windows 11 开发机上验证过：Agent 启动、授权取令牌、列出打印机并标出默认打印机、模板和 HTML 预览、缺少 `pdfium.dll` 时打印任务以 `failed` 结束且 Agent 不崩溃、NSIS 安装包静默安装和卸载；**没有用任何真实打印机出过纸**（只对 `Microsoft Print to PDF` 做过后端测试），托盘、授权弹窗、设置页、开机自启和安装包的 SmartScreen 提示也没有人工验证过，见[待办事项](docs/backlog.md)。macOS 的打印链路尚未实现。
+> **项目状态：开发中。** M1-a（Linux 链路）和 M1-b（Windows 链路：WebView2 渲染 HTML、PDFium + GDI 打到打印机、NSIS 安装包）已实现，但**没有用任何真实物理打印机出过纸**。验证程度分三档：
+>
+> - **CI 里验证**：Linux（Ubuntu）用 cups-pdf 虚拟打印机走通模板 PDF 到 CUPS 出文件，并在 `zh_CN.UTF-8` 下把中文 HTML 渲染成 PDF。Windows（`windows-latest`）对 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML 和模板预览端到端、安装包里带有 `pdfium.dll`。macOS 任务只编译和跑测试，没有 macOS 的打印链路。
+> - **只在一台 Windows 11 开发机上验证**：在 `Microsoft Print to PDF` 上位置误差不超过 0.1 mm、份数与逐份、WebView2 渲染的纸张尺寸和页边距、安装包静默安装与卸载、缺少 `pdfium.dll` 时打印任务以 `failed` 结束而 Agent 不崩溃。
+> - **没有验证**：任何真实打印机（含文字清晰度、不可打印边距、驱动对自定义纸张的处理）、托盘、授权弹窗、设置页、开机自启、安装包的 SmartScreen 提示。
+>
+> Windows 上驱动不接受自定义纸张时，只有 A4 会改用标准纸张编号，其他标准纸张（Letter、A5 等）退回驱动的默认纸张，内容仍按 1:1 不缩放。详见[待办事项](docs/backlog.md)和 [Windows 打印验证结论](docs/findings/windows-printing.md)。
 
 ## 为什么需要它
 
@@ -43,7 +49,7 @@
 
 ## 本地开发
 
-目前只有 Linux 链路。已验证的范围见上方“项目状态”：CI 覆盖 cups-pdf 虚拟打印机和 `zh_CN` 下的 HTML 渲染，真实打印机尚未验证。
+下面先写 Linux 上的开发步骤，Windows 的构建和检查在后面几节。已验证的范围见上方“项目状态”，真实打印机尚未验证。
 
 **系统依赖（Ubuntu / Debian）**
 
@@ -98,7 +104,7 @@ cargo test -p prt-print --test windows_print_to_pdf -- --ignored --nocapture
 pnpm --filter agent tauri build --debug --no-bundle; scripts\ci-e2e.ps1
 ```
 
-CI 在 Windows 上覆盖 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML/模板预览端到端和安装包里的 `pdfium.dll`；**不覆盖真实物理打印机出纸**，也不覆盖托盘、授权弹窗和设置页。
+CI 在 Windows 上覆盖 `Microsoft Print to PDF` 的出纸测试、Agent 的 HTML/模板预览端到端和安装包里的 `pdfium.dll`；**不覆盖真实物理打印机出纸**，也不覆盖托盘、授权弹窗、设置页、开机自启和 SmartScreen。
 
 需要真实环境的两项检查（CI 的 Ubuntu 任务里也会跑）：
 
@@ -147,6 +153,8 @@ pnpm --filter agent tauri build --bundles nsis # 产出 target/release/bundle/ns
 - 验证结论（[docs/findings/](docs/findings/)）：
   - [浏览器连通性验证](docs/findings/browser-connectivity.md)
   - [Linux 上用 WebKitGTK 把 HTML 转成 PDF](docs/findings/html-to-pdf-linux.md)
+  - [Windows 上用 PDFium 把 PDF 打到打印机](docs/findings/windows-printing.md)
+  - [Windows 上用 WebView2 把 HTML 转成 PDF](docs/findings/html-to-pdf-windows.md)
 
 ## 许可
 

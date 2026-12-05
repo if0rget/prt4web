@@ -1,6 +1,6 @@
 # 待办事项
 
-> 来源：M1-a（Linux 链路）各任务审查和整体审查留下的未处理事项，整理于 2026-12-04。
+> 来源：M1-a（Linux 链路）和 M1-b（Windows 链路）各任务审查和整体审查留下的未处理事项，整理于 2026-12-05。
 > 里程碑本身的任务见 [里程碑计划](./milestones.md)。处理掉一条就从这里删掉。
 
 优先级：**高** = 发布 v0.1 前应处理；**中** = 值得排期；**低** = 知道即可，顺手再改。
@@ -25,6 +25,9 @@
 - [ ] 开机自启（开关、重启后确实自启）
 - [ ] 从示例页完整打印一次（真实打印机，确认位置偏差、条码可扫）
 - [ ] SmartScreen 对未签名安装包的提示（以及用户怎么放行）
+- [ ] 安装与卸载：用交互方式（含中文界面）装一遍；WebView2 缺失时引导安装器的下载路径；装好后运行安装目录里的 exe（CI 和开发机只做了静默安装、检查文件、静默卸载）
+- [ ] 真实激光机和热敏机出纸的具体步骤、要记录的数据见 [windows-printing.md](./findings/windows-printing.md) 的“留给人工的验证步骤”；还包括不可打印边距、6–8 pt 中文在 203 dpi 上的清晰度、驱动私有区里的份数、逐份顺序、中文名和 `\\server\share` 打印机、脱机提交
+- [ ] Windows 渲染 HTML 的未验证项见 [html-to-pdf-windows.md](./findings/html-to-pdf-windows.md) 的“没有验证的事项”（沙箱、发布版构建、其他 Windows 和 WebView2 版本等）
 
 ## 高
 
@@ -67,6 +70,9 @@
 
 **出纸**
 
+- [ ] Windows：驱动不接受自定义纸张时，只有 A4 会改用标准纸张编号（`DMPAPER_A4`）；其他标准纸张（Letter、A5 等）退回驱动的默认纸张，内容仍按 1:1 不缩放，但纸张不是请求的那种。需要为常用标准纸张补上编号映射
+- [ ] Windows：打印时每页重新打开一次 PDF 文档，大文档会慢；改成由我们持有文档句柄、整个任务只打开一次（见 [windows-printing.md](./findings/windows-printing.md) 第 6 点）
+- [ ] Windows：打印机名解析的纯函数（读 UTF-16、匹配）没有针对零打印机、无默认打印机、非 ASCII 名字的单元测试
 - [ ] `lp` 超时被杀时任务可能已经进入队列，任务被标记为失败，重试会重复打印
 - [ ] 命令执行器在成功路径上等待输出没有时限；超时时只杀直接子进程
 - [ ] 没装 CUPS 时打印机列表为空，和"没有打印机"分不出来；deb/rpm 包没有声明对 `cups-client` 的依赖
@@ -98,10 +104,16 @@
 
 - [ ] [https.md](./https.md) 没有提 Chrome 的本地网络访问权限提示
 - [ ] 支持 PFX 证书（目前只支持 PEM）
-- [ ] NSIS 卸载程序会留下 `HKCU\Software\prt4web\prt4web`（值为安装目录）及其上级键，这是 Tauri 模板的行为；考虑自定义卸载模板清理
+- [ ] NSIS 卸载程序不清理 `HKCU\Software\<发布者>\prt4web`（默认值为安装目录）及其上级键。开发机上设置 `bundle.publisher` 之前装过的版本，发布者取自 `identifier`（`io.github.if0rget.prt4web`）得到 `github`，卸载后留下 `HKCU\Software\github\prt4web` 和空的 `HKCU\Software\github`（已观察到，仍留在那台开发机上）。现在 `tauri.conf.json` 已设 `publisher` 为 `prt4web`，新装包预计留下 `HKCU\Software\prt4web\prt4web`，这一点没有重新验证；CI 的卸载步骤也不检查注册表。考虑自定义卸载模板清理，并在卸载后检查注册表
 
 ## 低
 
+- Windows：`PRT4WEB_HOME` 指向无效路径时错误对话框会一直等人点击，无人值守时会挂住（与端口绑定失败路径相同）
+- Windows：CI 的安装包步骤不检查安装程序和卸载程序的退出码，也不确认卸载后文件已删除；`scripts/ci-e2e.ps1` 靠一行中文日志解析端口
+- Windows：`custom_size_accepted` 的文档注释没提 A4 走标准纸张编号的情况；`is_a4` 没有单元测试
+- Windows：HTML 渲染的文档请求过滤在出错时拦截（已改为失败即关闭），但 WebView2 对每个文档请求都会先触发 `WebResourceRequested` 这一假设只在顶层导航上验证过；设置窗口的数据目录不在 `PRT4WEB_HOME` 下
+- Windows：`prt-print` 的 `tempfile` 依赖在 Windows 上没用到；Agent 在 Windows 上编译有一个多余的 `mut` 警告（Task 2 记录，未再确认）
+- `scripts/win.sh`：被 SIGKILL 时会留下包装文件；`,`、`;`、`=` 会被 cmd 当作分隔符；冷启动首次构建耗时没有测过
 - 令牌比较的最后一步不是定长比较（256 位随机令牌下不可利用）
 - 授权名单的检查在等待锁之外，极小窗口内会对已批准来源多弹一次；名额先于守卫释放，极短窗口内可能多返回一次 429
 - 授权名单写盘在异步线程上做同步 IO；导入证书同理
