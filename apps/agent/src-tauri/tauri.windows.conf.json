@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": "node ../../scripts/check-pdfium.mjs"
+  },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../../../vendor/pdfium/win-x64/pdfium.dll": "pdfium.dll",
+      "../../../vendor/pdfium/win-x64/LICENSE": "pdfium/LICENSE",
+      "../../../vendor/pdfium/win-x64/VERSION": "pdfium/VERSION",
+      "../../../vendor/pdfium/win-x64/licenses": "pdfium/licenses"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
+}

@@ -38,6 +38,24 @@ prt4web 默认在 `http://127.0.0.1:17521`（被占用时依次是 `17522`、`17
 - **移除证书**：点 `移除`，HTTPS 端口立即停止接受新连接，证书和私钥文件被删除；已经建立的 WSS 连接不会被断开，直到网页自己断开（例如刷新页面）。HTTP 服务不受影响。
 - 启动时证书文件损坏，或 `17531`～`17533` 都被占用，HTTPS 不启动（设置页的 HTTPS 端口显示“未能启动”），HTTP 照常工作。
 
+### Windows 上的证书文件
+
+证书和私钥保存在 Agent 的配置目录下的 `tls` 子目录：默认是 `%APPDATA%\io.github.if0rget.prt4web\tls\`（即 `C:\Users\<用户名>\AppData\Roaming\...`）。Windows 上 Agent 不额外设置文件权限（unix 上是目录 0700、文件 0600），访问控制完全继承自上级目录。
+
+在一台 Windows 11 开发机上用 `icacls` 查看上级目录 `%APPDATA%`（Agent 尚未在这台机器上创建过自己的目录，所以查看的是将来会被继承的那一层）：
+
+```
+C:\Users\<用户名>\AppData\Roaming NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                               BUILTIN\Administrators:(I)(OI)(CI)(F)
+                               <主机名>\<用户名>:(I)(OI)(CI)(F)
+```
+
+也就是只有当前用户、SYSTEM 和管理员组有完全控制权（`(I)` 表示继承，`(OI)(CI)` 表示子文件和子目录继续继承），其他普通用户读不到。`%LOCALAPPDATA%\Temp` 的 ACL 相同。注意：
+
+- 设置了环境变量 `PRT4WEB_HOME` 时，配置目录改为 `<PRT4WEB_HOME>\config`，ACL 取决于那个位置，不一定同样严格。
+- 管理员和 SYSTEM 能读到私钥，这与 Windows 上其他应用的用户级数据一致；不要把证书目录放在所有用户可读的位置（例如 `C:\Users\Public`）。
+- 导入新证书时的“替换已有文件”用重命名完成，Windows 上的单元测试（`tls_store`，10 项）全部通过，包括覆盖已有证书一对的场景。
+
 ## 检查是否生效
 
 ```bash

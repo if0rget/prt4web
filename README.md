@@ -2,7 +2,7 @@
 
 开源的 Web 打印方案：网页通过 JS SDK 调用本机常驻的打印服务，实现静默打印、精确套打、模板设计和小票标签打印。定位类似 Lodop / C-Lodop，支持 Windows、macOS 和 Linux。
 
-> **项目状态：开发中。** M1-a（Linux 链路：SDK、托盘 Agent、模板与 HTML 渲染成 PDF、CUPS 打印）已实现。目前验证到的程度：CI（Ubuntu）里用 cups-pdf 虚拟打印机走通了模板 PDF 交给 CUPS 出文件的后端链路，并在 `zh_CN.UTF-8` 下启动 Agent 把中文 HTML 渲染成 PDF；还没有在真实打印机上出过纸。Windows 与 macOS 的打印链路尚未实现。
+> **项目状态：开发中。** M1-a（Linux 链路：SDK、托盘 Agent、模板与 HTML 渲染成 PDF、CUPS 打印）和 M1-b（Windows 链路：WebView2 渲染 HTML、PDFium + GDI 打到打印机、NSIS 安装包）已实现。目前验证到的程度：Linux 上 CI（Ubuntu）用 cups-pdf 虚拟打印机走通了模板 PDF 交给 CUPS 出文件的后端链路，并在 `zh_CN.UTF-8` 下把中文 HTML 渲染成 PDF。Windows 上在一台 Windows 11 开发机上验证过：Agent 启动、授权取令牌、列出打印机并标出默认打印机、模板和 HTML 预览、缺少 `pdfium.dll` 时打印任务以 `failed` 结束且 Agent 不崩溃、NSIS 安装包静默安装和卸载；**没有用任何真实打印机出过纸**（只对 `Microsoft Print to PDF` 做过后端测试），托盘、授权弹窗、设置页、开机自启和安装包的 SmartScreen 提示也没有人工验证过，见[待办事项](docs/backlog.md)。macOS 的打印链路尚未实现。
 
 ## 为什么需要它
 
@@ -114,6 +114,18 @@ scripts/win.sh --no-sync cargo test -p prt-core  # 跳过同步（刚同步过�
 - 同步目录可用环境变量 `PRT4WEB_WIN_DIR` 修改（WSL 路径，默认 `/mnt/c/dev/prt4web`）；`target/`、`node_modules/` 等不会同步，也不会被删除。
 - 参数里不能有 `& | < > ^ % " !` 和换行（cmd.exe 会曲解它们），否则脚本直接拒绝并以退出码 2 退出；空格可以用。
 - 命令的退出码即脚本的退出码；不在 WSL 里（没有 `cmd.exe`）、同步失败等脚本自身的错误同样是 2。
+**构建 Windows 安装包**（在 Windows 上，或 `scripts/win.sh`）
+
+```bash
+pnpm install --frozen-lockfile
+pnpm fetch:pdfium                              # 下载并校验 PDFium，放到 vendor/pdfium/win-x64/
+pnpm --filter agent tauri build --bundles nsis # 产出 target/release/bundle/nsis/*-setup.exe
+```
+
+- `pdfium.dll` 只会从 `prt4web-agent.exe` 所在目录加载。安装包按当前用户安装（不需要管理员），把 `pdfium.dll` 与 PDFium 许可文件装在 exe 旁边；`cargo build`、`cargo test`、`tauri dev` 会把 DLL 复制到输出目录。
+- 没有运行 `pnpm fetch:pdfium` 时，普通 `cargo build` 只给出警告；`tauri build` 打包前的检查会失败并提示先取 PDFium（没有 PDFium 的安装包无法打印）。
+- WebView2 缺失时，安装包会下载微软的引导安装器。安装包没有代码签名，Windows SmartScreen 会提示。
+
 - 涉及真实打印的测试只能打到 `Microsoft Print to PDF` 并指定输出文件，不要对默认打印机出纸。
 
 ## 文档
