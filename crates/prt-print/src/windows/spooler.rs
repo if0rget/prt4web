@@ -6,7 +6,7 @@ use crate::{PrintError, PrintOptions, Printer};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DMCOLLATE_FALSE, DMCOLLATE_TRUE, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_USER, DM_COLLATE,
+    DEVMODEW, DMCOLLATE_FALSE, DMCOLLATE_TRUE, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_A4, DMPAPER_USER, DM_COLLATE,
     DM_COPIES, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
     DM_PAPERWIDTH,
 };
@@ -255,6 +255,11 @@ fn tenth_mm(mm: f32) -> i16 {
     (mm * 10.0).round().clamp(1.0, f32::from(i16::MAX)) as i16
 }
 
+/// 是否 A4（210×297 mm，不分方向，容差 0.5 mm）。
+fn is_a4(w: f32, h: f32) -> bool {
+    (w.min(h) - 210.0).abs() <= 0.5 && (w.max(h) - 297.0).abs() <= 0.5
+}
+
 /// 取打印机默认设置，按 `opts` 设自定义纸张、方向和份数，交驱动校正（不弹任何界面）。
 pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, PrintError> {
     let (w, h) = (opts.page_width_mm, opts.page_height_mm);
@@ -287,12 +292,19 @@ pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, Pr
     // SAFETY: 驱动刚写入了完整的 DEVMODEW；union 里打印机用的是 Anonymous1 这一组字段。
     unsafe {
         let dm = &mut *pin;
-        dm.dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH | DM_ORIENTATION | DM_COPIES;
+        dm.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
         let p = &mut dm.Anonymous1.Anonymous1;
-        p.dmPaperSize = DMPAPER_USER as i16;
-        // 宽取短边、长取长边，方向另由 dmOrientation 表示。
-        p.dmPaperWidth = tenth_mm(w.min(h));
-        p.dmPaperLength = tenth_mm(w.max(h));
+        if is_a4(w, h) {
+            // 驱动不接受自定义纸张时会退回打印机的默认纸张（美国区域通常是 Letter），
+            // 所以 A4 要用标准纸张编号，不能指望默认值恰好是 A4。
+            p.dmPaperSize = DMPAPER_A4 as i16;
+        } else {
+            dm.dmFields |= DM_PAPERWIDTH | DM_PAPERLENGTH;
+            p.dmPaperSize = DMPAPER_USER as i16;
+            // 宽取短边、长取长边，方向另由 dmOrientation 表示。
+            p.dmPaperWidth = tenth_mm(w.min(h));
+            p.dmPaperLength = tenth_mm(w.max(h));
+        }
         p.dmOrientation = if w > h { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT } as i16;
         p.dmCopies = copies as i16;
         if copies > 1 {
