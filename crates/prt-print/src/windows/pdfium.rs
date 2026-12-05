@@ -17,7 +17,7 @@
 //!
 //! 加载方式：`LoadLibraryExW` 加 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`，
 //! 依赖只在 dll 所在目录和 System32 里找，不看当前目录和 PATH。
-//! `FPDF_InitLibrary` 全进程只调一次，库加载后永不卸载。
+//! 每次成功加载都在锁内调一次 `FPDF_InitLibrary`（对同一模块重复调用是幂等的）；`shared()` 只加载一次，库加载后永不卸载。
 
 use crate::PrintError;
 use libloading::os::windows::{
@@ -41,15 +41,16 @@ type Handle = *mut c_void;
 ///
 /// 不能在模块外构造：
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use prt_print::windows::pdfium::LockGuard;
-/// let m = std::sync::Mutex::new(());
-/// let _g = LockGuard { _guard: m.lock().unwrap(), _not_send: std::marker::PhantomData };
+/// static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// // 字段类型都对得上（'static 的守卫），唯一的错误是字段私有。
+/// let _g = LockGuard { _guard: M.lock().unwrap(), _not_send: std::marker::PhantomData };
 /// ```
 ///
 /// 引用不能跨线程共享：
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// fn assert_send<T: Send>(_: T) {}
 /// let g = prt_print::windows::pdfium::lock();
 /// assert_send(&g);
@@ -255,6 +256,10 @@ impl Page<'_> {
     ///
     /// # Safety
     /// `hdc` 必须是有效的设备上下文，并在调用期间保持有效。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "与 FPDF_RenderPage 的参数一一对应，包成结构体反而难以对照 fpdfview.h"
+    )]
     pub unsafe fn render_to_dc(
         &self,
         hdc: *mut c_void,

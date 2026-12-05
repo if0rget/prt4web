@@ -1,7 +1,7 @@
 //! 枚举本机和已连接的网络打印机，解析打印机名，按打印选项准备 DEVMODE。
 
 use super::gdi::{self, wide};
-use crate::placement::px_to_mm;
+use crate::placement::{px_to_mm, DeviceGeometry};
 use crate::{PrintError, PrintOptions, Printer};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER};
@@ -173,8 +173,38 @@ pub struct PaperChoice {
     pub custom_size_accepted: bool,
     /// 实际纸张的宽高（mm，已按方向；从信息上下文的 `PHYSICALWIDTH/HEIGHT` 量出）。
     pub paper_mm: (f32, f32),
-    /// 驱动自己处理份数（校正后 `dmCopies` 等于请求）。否则 `devmode` 里的份数已改成 1，由调用者重复画。
+    /// 驱动保留了请求的份数（校正后 `dmCopies` 等于请求）。
     pub copies_by_driver: bool,
+    /// 驱动保留了逐份打印（`DM_COLLATE` 且 `DMCOLLATE_TRUE`）；只在份数大于 1 时有意义。
+    /// 多页多份时驱动不保留它，调用者要自己重复整份文档（并用 [`set_single_copy`] 让驱动只出一份）。
+    pub collate_by_driver: bool,
+}
+
+/// 设备参数（只读查询的结果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub geometry: DeviceGeometry,
+    /// 纸张的物理宽高（设备像素，已按方向）。
+    pub paper_px: (i32, i32),
+}
+
+/// 用一份 DEVMODE 查询打印机的分辨率、物理偏移和纸张像素。
+/// 只建信息上下文（`CreateICW`），不能画，也不会产生任何打印任务；主要供测试和诊断用。
+pub fn device_info(printer: &str, devmode: &[u8]) -> Result<DeviceInfo, PrintError> {
+    let ic = gdi::PrinterDc::info(printer, devmode)?;
+    Ok(DeviceInfo { geometry: ic.geometry()?, paper_px: ic.paper_px() })
+}
+
+/// 把 DEVMODE 里的份数改成 1（由我们自己重复画时用）。
+pub(crate) fn set_single_copy(devmode: &mut [u8]) -> Result<(), PrintError> {
+    let mut buf = gdi::aligned(devmode)?;
+    // SAFETY: buf 是对齐的、至少 sizeof(DEVMODEW) 字节的副本。
+    unsafe {
+        let dm = &mut *buf.as_mut_ptr().cast::<DEVMODEW>();
+        dm.Anonymous1.Anonymous1.dmCopies = 1;
+        std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), devmode.as_mut_ptr(), devmode.len());
+    }
+    Ok(())
 }
 
 /// 份数的有效范围，与 CUPS 后端一致。
@@ -249,15 +279,13 @@ pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, Pr
     drop(handle);
 
     // SAFETY: 驱动刚写入了校正后的完整 DEVMODEW。
-    let copies_by_driver = unsafe {
-        let dm = &mut *pout;
-        let p = &mut dm.Anonymous1.Anonymous1;
-        let kept = dm.dmFields.contains(DM_COPIES) && i64::from(p.dmCopies) == i64::from(copies);
-        if !kept {
-            // 由我们重复画，驱动只出一份。
-            p.dmCopies = 1;
-        }
-        kept
+    let (copies_by_driver, collate_by_driver) = unsafe {
+        let dm = &*pout;
+        let p = &dm.Anonymous1.Anonymous1;
+        (
+            dm.dmFields.contains(DM_COPIES) && i64::from(p.dmCopies) == i64::from(copies),
+            dm.dmFields.contains(DM_COLLATE) && dm.dmCollate == DMCOLLATE_TRUE,
+        )
     };
 
     let mut devmode = vec![0u8; size];
@@ -271,5 +299,5 @@ pub fn devmode_for(printer: &str, opts: &PrintOptions) -> Result<PaperChoice, Pr
     let paper_mm = (px_to_mm(pw, g.dpi_x), px_to_mm(ph, g.dpi_y));
     let custom_size_accepted = (paper_mm.0 - w).abs() <= 0.5 && (paper_mm.1 - h).abs() <= 0.5;
 
-    Ok(PaperChoice { devmode, custom_size_accepted, paper_mm, copies_by_driver })
+    Ok(PaperChoice { devmode, custom_size_accepted, paper_mm, copies_by_driver, collate_by_driver })
 }

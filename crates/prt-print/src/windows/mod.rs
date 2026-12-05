@@ -5,18 +5,22 @@
 //! 2. 加载 PDFium，读出页数和每页尺寸（PDF 不可用时不产生打印任务）。
 //! 3. 按打印选项准备 DEVMODE（自定义纸张、方向、份数），交驱动校正。
 //! 4. 创建 DC，`StartDocW`，逐页 `StartPage` → `FPDF_RenderPage` → `EndPage`，最后 `EndDoc`。
-//!    任何一步失败都 `AbortDoc`（见 [`gdi::Document`]），队列里不留半份文档。
+//!    任何一步失败都 `AbortDoc`（见 `gdi::Document`），队列里不留半份文档。
 //!
 //! 页面按 1:1 物理尺寸从纸张物理左上角画起，任何情况下都不缩放（见 [`crate::placement`]）。
 //!
 //! PDFium 锁只在画每一页时持有（每页重新打开一次文档）：`StartPage` / `EndPage` / `EndDoc`
 //! 可能因为后台打印服务或驱动变慢而阻塞，持锁跨越整份文档会让其他 PDFium 用户（如预览）一起等。
-//! 代价是每页多一次从内存解析文档（只读交叉引用表，很快）。
+//! 代价是每页（我们自己重复份数时还要乘以份数）都重新从内存打开文档：重新解析交叉引用表、页面树和该页的资源。
+//! 更好的做法（待做）：让 PDFium 文档句柄不绑定在锁守卫的生命周期上，整份任务只打开一次，每页只取一次锁。
+//!
+//! 份数：驱动保留了 `dmCopies`（多页时还要保留逐份 `DMCOLLATE_TRUE`）就交给驱动，否则由我们把整份文档
+//! 重复画 `copies` 遍，保证多页多份的顺序是 1,2,1,2，而不是 1,1,2,2（见 [`repeat_ourselves`]）。
 //!
 //! 需要用户选择输出文件的打印机（如 `Microsoft Print to PDF`）在 [`PrintBackend::print_pdf`]
 //! 里会弹出系统的保存对话框，这是系统行为，不拦截。
 
-pub mod gdi;
+pub(crate) mod gdi;
 pub mod pdfium;
 pub mod spooler;
 
@@ -45,7 +49,7 @@ impl WindowsBackend {
         if !output.is_absolute() {
             return Err(PrintError::Io(format!("输出文件必须是绝对路径：{}", output.display())));
         }
-        print_job(pdf, opts, Some(output), &|_, _| Ok(()))
+        print_job(pdf, opts, Some(output), &NoHooks)
     }
 }
 
@@ -61,18 +65,37 @@ impl PrintBackend for WindowsBackend {
     }
 
     fn print_pdf(&self, pdf: &[u8], opts: &PrintOptions) -> Result<String, PrintError> {
-        print_job(pdf, opts, None, &|_, _| Ok(()))
+        print_job(pdf, opts, None, &NoHooks)
     }
 }
 
-/// 每页开始前的钩子：参数是任务号和已经画完的页数。只有测试用它注入失败。
-type BeforePage<'a> = &'a dyn Fn(u32, usize) -> Result<(), PrintError>;
+/// 打印过程中的注入点。生产代码只用 [`NoHooks`]（全部是默认实现，什么也不改）；
+/// 只有本模块的测试实现它，用来注入失败或强制由我们重复份数。
+trait JobHooks {
+    /// 每页开始前调用：参数是任务号和已经画完的页数。
+    fn before_page(&self, _job: u32, _drawn: usize) -> Result<(), PrintError> {
+        Ok(())
+    }
+    /// 整份文档要画几遍；参数是正常算出的遍数。
+    fn repeats(&self, computed: u32) -> u32 {
+        computed
+    }
+}
+
+struct NoHooks;
+impl JobHooks for NoHooks {}
+
+/// 是否由我们重复画整份文档（而不是交给驱动的 `dmCopies`）。
+/// 驱动没保留份数，或者多页时没保留逐份打印，都算驱动做不到：多页多份必须是 1,2,1,2。
+fn repeat_ourselves(copies: u32, pages: usize, driver_kept_copies: bool, driver_kept_collate: bool) -> bool {
+    copies > 1 && (!driver_kept_copies || (pages > 1 && !driver_kept_collate))
+}
 
 fn print_job(
     pdf: &[u8],
     opts: &PrintOptions,
     output: Option<&Path>,
-    before_page: BeforePage<'_>,
+    hooks: &impl JobHooks,
 ) -> Result<String, PrintError> {
     let printer = spooler::resolve(opts.printer.as_deref())?;
 
@@ -80,9 +103,18 @@ fn print_job(
     let sizes = lib.page_sizes_pt(pdf)?;
 
     let choice = spooler::devmode_for(&printer, opts)?;
-    let repeats = if choice.copies_by_driver { 1 } else { spooler::clamp_copies(opts.copies) };
+    let copies = spooler::clamp_copies(opts.copies);
+    let mut devmode = choice.devmode;
+    let repeats = if repeat_ourselves(copies, sizes.len(), choice.copies_by_driver, choice.collate_by_driver) {
+        // 驱动只出一份，由我们重复。
+        spooler::set_single_copy(&mut devmode)?;
+        copies
+    } else {
+        1
+    };
+    let repeats = hooks.repeats(repeats);
 
-    let dc = gdi::PrinterDc::create(&printer, &choice.devmode)?;
+    let dc = gdi::PrinterDc::create(&printer, &devmode)?;
     let geometry = dc.geometry()?;
     let rects: Vec<DeviceRect> = sizes.iter().map(|&s| page_rect(s, geometry)).collect();
 
@@ -90,7 +122,7 @@ fn print_job(
     let mut drawn = 0;
     for _ in 0..repeats {
         for (index, rect) in rects.iter().enumerate() {
-            before_page(doc.job_id(), drawn)?;
+            hooks.before_page(doc.job_id(), drawn)?;
             let page = doc.start_page()?;
             render_page(lib, pdf, index, &dc, rect)?;
             page.finish()?;
@@ -130,6 +162,7 @@ fn render_page(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::Once;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
@@ -137,10 +170,53 @@ mod tests {
 
     const PRINTER: &str = "Microsoft Print to PDF";
 
+    /// 只设置一次 dll 目录（在任何测试第一次调用 `pdfium::shared()` 之前）。
     fn setup() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium/win-x64");
-        let dir = dir.canonicalize().expect("找不到 vendor/pdfium/win-x64：请先运行 pnpm fetch:pdfium");
-        std::env::set_var("PRT4WEB_PDFIUM_DIR", dir);
+        static ENV: Once = Once::new();
+        ENV.call_once(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium/win-x64");
+            let dir = dir.canonicalize().expect("找不到 vendor/pdfium/win-x64：请先运行 pnpm fetch:pdfium");
+            std::env::set_var("PRT4WEB_PDFIUM_DIR", dir);
+        });
+    }
+
+    /// 只有真打印的测试取这把锁：一个打印队列、一台虚拟打印机，串行执行。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 安全闸：只允许 `Microsoft Print to PDF`。
+    fn pdf_printer() -> String {
+        let printer = spooler::resolve(Some(PRINTER)).unwrap();
+        assert_eq!(printer, PRINTER, "只允许打到 {PRINTER}");
+        printer
+    }
+
+    #[test]
+    fn single_copy_never_repeats() {
+        for (kc, kl) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!repeat_ourselves(1, 1, kc, kl));
+            assert!(!repeat_ourselves(1, 5, kc, kl));
+        }
+    }
+
+    #[test]
+    fn driver_without_copies_means_we_repeat() {
+        assert!(repeat_ourselves(2, 1, false, true));
+        assert!(repeat_ourselves(3, 4, false, true));
+    }
+
+    #[test]
+    fn single_page_ignores_collation() {
+        assert!(!repeat_ourselves(2, 1, true, false));
+    }
+
+    #[test]
+    fn multi_page_needs_driver_collation() {
+        // 驱动保留份数但丢了逐份：会打成 1,1,2,2，所以我们自己重复。
+        assert!(repeat_ourselves(2, 2, true, false));
+        assert!(!repeat_ourselves(2, 2, true, true));
     }
 
     /// 队列里是否还有这个任务号（`GetJobW` 对不存在的任务报 ERROR_INVALID_PARAMETER）。
@@ -158,15 +234,16 @@ mod tests {
         ok.as_bool() || err.code() != ERROR_INVALID_PARAMETER.to_hresult()
     }
 
-    /// 两页 100x150mm 的 PDF，每页一个黑色方块。
+    /// 两页 100x150mm 的 PDF：第 1 页一个黑色方块，第 2 页两个，用来区分页序。
     fn two_page_pdf() -> Vec<u8> {
         use lopdf::{dictionary, Document, Object, Stream};
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
-        let kids: Vec<Object> = (0..2)
-            .map(|_| {
-                let content =
-                    doc.add_object(Stream::new(dictionary! {}, b"0 g 28 340 57 57 re f".to_vec()));
+        let pages: [&[u8]; 2] = [b"0 g 28 340 57 57 re f", b"0 g 28 340 57 57 re f 28 200 57 57 re f"];
+        let kids: Vec<Object> = pages
+            .iter()
+            .map(|ops| {
+                let content = doc.add_object(Stream::new(dictionary! {}, ops.to_vec()));
                 let media: Vec<Object> = vec![0.into(), 0.into(), 283.into(), 425.into()];
                 doc.add_object(dictionary! {
                     "Type" => "Page", "Parent" => pages_id, "MediaBox" => media, "Contents" => content
@@ -188,8 +265,8 @@ mod tests {
     #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
     fn failure_after_start_doc_aborts_the_job() {
         setup();
-        let printer = spooler::resolve(Some(PRINTER)).unwrap();
-        assert_eq!(printer, PRINTER, "只允许打到 {PRINTER}");
+        let _s = serial();
+        let printer = pdf_printer();
         // 两页：第一页画完后，在第二页开始前失败。
         let pdf = two_page_pdf();
         let opts = PrintOptions {
@@ -200,17 +277,24 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pdf");
-        let seen = Cell::new(None);
-        let result = print_job(&pdf, &opts, Some(&out), &|job, drawn| {
-            seen.set(Some(job));
-            if drawn == 1 {
-                // 失败前任务确实在队列里。
-                assert!(job_exists(job), "任务 {job} 应在队列里");
-                Err(PrintError::Spooler("测试注入的失败".into()))
-            } else {
-                Ok(())
+        struct FailOnSecondPage {
+            seen: Cell<Option<u32>>,
+        }
+        impl JobHooks for FailOnSecondPage {
+            fn before_page(&self, job: u32, drawn: usize) -> Result<(), PrintError> {
+                self.seen.set(Some(job));
+                if drawn == 1 {
+                    // 失败前任务确实在队列里。
+                    assert!(job_exists(job), "任务 {job} 应在队列里");
+                    Err(PrintError::Spooler("测试注入的失败".into()))
+                } else {
+                    Ok(())
+                }
             }
-        });
+        }
+        let hooks = FailOnSecondPage { seen: Cell::new(None) };
+        let result = print_job(&pdf, &opts, Some(&out), &hooks);
+        let seen = hooks.seen;
         let job = seen.get().expect("没有开始任务");
         println!("任务 {job}：{result:?}");
         assert_eq!(result, Err(PrintError::Spooler("测试注入的失败".into())));
@@ -222,5 +306,66 @@ mod tests {
         assert!(!job_exists(job), "AbortDoc 之后任务 {job} 仍在队列里");
         std::thread::sleep(Duration::from_secs(3));
         assert!(!out.exists(), "AbortDoc 之后不应有输出文件");
+    }
+
+    /// 等后台打印服务写完输出（最多 30 秒）。
+    fn wait_for_output(path: &Path) -> Vec<u8> {
+        let start = Instant::now();
+        let mut last = None;
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Ok(bytes) = std::fs::read(path) {
+                if !bytes.is_empty() && last == Some(bytes.len()) && lopdf::Document::load_mem(&bytes).is_ok() {
+                    return bytes;
+                }
+                last = Some(bytes.len());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("30 秒内没有得到输出文件 {}", path.display());
+    }
+
+    /// 由我们重复份数的分支（`Microsoft Print to PDF` 接受 dmCopies，正常走不到）：
+    /// 强制把两页文档画两遍，输出 4 页，顺序 1,2,1,2。
+    #[test]
+    #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
+    fn repeated_copies_are_collated() {
+        setup();
+        let _s = serial();
+        struct TwoRepeats;
+        impl JobHooks for TwoRepeats {
+            fn repeats(&self, computed: u32) -> u32 {
+                assert_eq!(computed, 1, "份数为 1 时不应自己重复");
+                2
+            }
+        }
+        let opts = PrintOptions {
+            printer: Some(pdf_printer()),
+            copies: 1,
+            page_width_mm: 100.0,
+            page_height_mm: 150.0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        let job = print_job(&two_page_pdf(), &opts, Some(&out), &TwoRepeats).unwrap();
+        println!("任务号：{job}");
+        let bytes = wait_for_output(&out);
+        let doc = lopdf::Document::load_mem(&bytes).unwrap();
+        // 每页的子路径数（m / re）：第 1 页一个方块，第 2 页两个（两个方块可能合成同一次填充，所以不数 f）。
+        let fills: Vec<usize> = doc
+            .page_iter()
+            .map(|id| {
+                doc.get_and_decode_page_content(id)
+                    .unwrap()
+                    .operations
+                    .iter()
+                    .filter(|op| matches!(op.operator.as_str(), "m" | "re"))
+                    .count()
+            })
+            .collect();
+        println!("每页子路径数：{fills:?}");
+        assert_eq!(fills.len(), 4, "应输出 4 页");
+        assert_eq!(fills[0], fills[2]);
+        assert_eq!(fills[1], fills[3]);
+        assert!(fills[0] < fills[1], "页序应为 1,2,1,2：{fills:?}");
     }
 }

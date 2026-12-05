@@ -19,10 +19,12 @@
 2. 加载 PDFium，读出页数和每页尺寸。PDF 无效时返回 `Io` 错误，不产生打印任务。
 3. `spooler::devmode_for`：`OpenPrinterW` → `DocumentPropertiesW` 取默认 DEVMODE → 设 `DMPAPER_USER`、`dmPaperWidth`=短边、`dmPaperLength`=长边（0.1 mm）、`dmOrientation`（宽 > 高为横向）、`dmCopies`（1–999，>1 时 `DMCOLLATE_TRUE`）→ `DocumentPropertiesW(DM_IN_BUFFER | DM_OUT_BUFFER)` 让驱动校正（不弹界面）。
    - 实际纸张不靠解读 `dmPaperSize/Width/Length`（各家驱动写法不同），而是用校正后的 DEVMODE 建一个信息上下文（`CreateICW`，不产生任务），读 `PHYSICALWIDTH/HEIGHT` 和 `LOGPIXELSX/Y` 换算成 mm；与请求相差超过 0.5 mm 记为 `custom_size_accepted = false`，沿用驱动的纸张，不报错。
-   - 校正后 `dmCopies` 不等于请求时，把 DEVMODE 里的份数改成 1，由我们把整份文档重复画 `copies` 遍。
+   - 份数交给驱动的条件：校正后 `dmCopies` 等于请求，并且（文档多于一页时）驱动保留了 `DM_COLLATE` + `DMCOLLATE_TRUE`。否则把 DEVMODE 里的份数改成 1，由我们把整份文档重复画 `copies` 遍，保证多页多份的顺序是 1,2,1,2，绝不是 1,1,2,2（判断是纯函数 `repeat_ourselves`，有单元测试）。
 4. `CreateDCW` → `StartDocW`（返回的任务号就是 `print_pdf` 的返回值）→ 每页 `StartPage` → 渲染 → `EndPage` → `EndDoc`。DC、文档、页面都是 RAII 守卫（`windows/gdi.rs`）：文档没有 `finish()` 就被丢弃时 `AbortDoc`。
 5. 位置：页面矩形 = 起点 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`，宽高 `round(pt / 72 × LOGPIXELSX/Y)`（`crate::placement`，纯函数，三个平台都跑单元测试，覆盖非零偏移和 X/Y 不同的 DPI）。不缩放到纸张，也不缩放到可打印区域；页面比纸大时超出部分被裁掉。
-6. PDFium 锁只在画每一页时持有，每页重新从内存打开一次文档。理由：`StartPage` / `EndPage` / `EndDoc` 会走后台打印服务和驱动，可能很慢（实测 `EndDoc` 在 `Microsoft Print to PDF` 上 0.5–0.9 s），持锁跨越整份文档会让其他 PDFium 用户（如预览）一起等。代价是每页多一次文档解析（只读交叉引用表）。
+6. PDFium 锁只在画每一页时持有，每页重新从内存打开一次文档。理由：`StartPage` / `EndPage` / `EndDoc` 会走后台打印服务和驱动，可能很慢（实测 `EndDoc` 在 `Microsoft Print to PDF` 上 0.5–0.9 s），持锁跨越整份文档会让其他 PDFium 用户（如预览）一起等。
+   代价不小：每页都要重新解析交叉引用表、页面树和该页的资源（字体、图片等）；由我们重复份数时还要再乘以份数。页数多、资源大的文档会明显变慢（没有测过大文档）。
+   **待做的更好做法**：让 PDFium 文档句柄不绑定在锁守卫的生命周期上（由我们拥有、只在持锁时使用），整个任务只打开一次文档，每页只取一次锁画这一页。
 
 ### 取整误差
 
@@ -44,7 +46,8 @@
 | 横向 A4（297×210） | 输出 297.01×210.02 mm，宽 > 高；黑块 19.90/29.90/40.10/10.10 mm |
 | 自定义 100×150 mm | `custom_size_accepted = false`，驱动给 A4（4961×7016 像素 = 210.0×297.0 mm）；输出 A4 页，(10,10) 处 20×20 mm 方块测得左 10.00、上 10.00、宽 20.10、高 20.10 mm，**没有缩放** |
 | 三页 | 输出 3 页，各页方块分别在 y = 19.90 / 69.90 / 119.90 mm（期望 20/70/120），页序正确 |
-| 两份 | 驱动接受 `dmCopies = 2`（`copies_by_driver = true`），输出 2 页 |
+| 两份 | 驱动保留 `dmCopies = 2`（`copies_by_driver = true`），但**没有保留逐份**（`collate_by_driver = false`）；单页文档交给驱动，输出 2 页。按规则，在这台打印机上打多页多份时会由我们自己重复整份文档 |
+| 由我们重复份数（测试里强制把两页文档画两遍） | 输出 4 页，每页子路径数 1,2,1,2，顺序正确。这条分支在正常的 `Microsoft Print to PDF` 打印里走不到 |
 | 未知打印机 | `PrinterNotFound`，GDI 对象数不变，无输出文件 |
 | 无效 PDF | `Io("不是可用的 PDF：文件格式不对或已损坏（PDFium 错误码 3）")`，在开始任务之前失败，无输出文件 |
 | StartDoc 之后失败（测试钩子在第 2 页开始前注入错误） | 返回该错误；`AbortDoc` 后任务在约 0.4 s 内从队列消失（`GetJobW` 查不到），3 s 后仍无输出文件 |
@@ -60,7 +63,7 @@ PDFium 往打印机 DC 画文字时默认把字形转成路径（只有调用实
 
 - 好处：与字体是否安装无关，打印结果与预览一致；仍是矢量，在任何分辨率下边缘都由打印机按自己的分辨率栅格化，不会像先转位图那样发虚。
 - 代价：输出不能选中/搜索文字（对纸质打印无影响）；文字很多的页面，打印数据比真正的文字大。打印机自带字体、驱动的“字体替换”等功能用不上。
-- 测试 `output_keeps_text_as_text` 因此改为断言：没有位图（XObject 图片和内嵌图片都为 0）、有矢量填充、文字区域确实画出了内容；同时打印字体数量。
+- 原计划的测试 `output_keeps_text_as_text`（断言有字体资源）因此改为 `output_is_vector_not_bitmap`：页面以及任意层级的 Form XObject 里都没有位图（Image XObject 和内嵌图片 `BI` 都为 0），有矢量填充，文字区域确实画出了内容；同时打印字体数量。也就是说，我们验证的是“矢量、不是整页位图”，不是“文字仍是文字”。
 
 ## 没有验证的（重要）
 
@@ -70,7 +73,9 @@ PDFium 往打印机 DC 画文字时默认把字形转成路径（只有调用实
 - **文字清晰度**：轮廓文字在激光机、热敏机上的实际效果，尤其是小字号（6–8 pt）中文在 203 dpi 热敏机上。
 - **不可打印边距的校正**：`Microsoft Print to PDF` 的 `PHYSICALOFFSETX/Y` 都是 0，所以“起点移到 `(-PHYSICALOFFSETX, -PHYSICALOFFSETY)`”这一步在真机上是否让内容正好落在纸张物理左上角，只有纯函数单元测试，没有实物证明。被不可打印边距裁掉的内容是否符合预期也没看过。
 - **自定义纸张**：热敏标签机通常接受自定义纸张（或有 100×150 等预设），但驱动是否接受 `DMPAPER_USER`、是否会自动旋转、是否有自己的“缩放到纸张”选项覆盖我们的设置，都没验证。
-- **驱动处理份数**：只看到 `Microsoft Print to PDF` 接受 `dmCopies`。驱动声称接受份数却实际只出一份的情况我们发现不了；份数不接受时由我们重复画的分支没有在真机上走过（会走到哪个分支只看驱动校正结果）。
+- **驱动处理份数**：只看到 `Microsoft Print to PDF` 接受 `dmCopies`。驱动声称接受份数却实际只出一份的情况我们发现不了；由我们重复画的分支只在测试里强制走过，没有在真机上因驱动不支持而自然走到。
+- **逐份打印（collation）**：从没观察过驱动对多页多份的实际出纸顺序。`Microsoft Print to PDF` 的两份测试是单页文档；驱动“保留了 `DMCOLLATE_TRUE` 却按 1,1,2,2 出纸”的情况我们发现不了。
+- **非 ASCII 和网络打印机名**：只用过 `Microsoft Print to PDF` 这个本地 ASCII 名字走 `wide()` → `OpenPrinterW` / `DocumentPropertiesW` / `CreateICW` / `CreateDCW`。中文名的打印机（如“财务室打印机”）、共享到网络上的打印机（`\\server\打印机`，UNC 名，通过 `PRINTER_ENUM_CONNECTIONS` 列出）都没有试过。
 - **脱机、缺纸、卡纸、网络打印机断开**：`StartDocW` 通常仍成功（任务进入队列），返回任务号；没有实测。
 - **`print_pdf` 不带输出文件的路径**：对 `Microsoft Print to PDF` 这类端口为 `PORTPROMPT:` 的打印机会弹系统保存对话框（系统行为，不拦截）；为了不在桌面上弹窗，这条路径没有在任何打印机上跑过，只有“未知打印机被拒绝”在创建 DC 之前就返回。
 - **非 600 dpi、X/Y 分辨率不同的设备**：只在纯函数测试里覆盖。
@@ -85,7 +90,9 @@ PDFium 往打印机 DC 画文字时默认把字形转成路径（只有调用实
 3. 看四角细线被裁掉多少，记录驱动报告的 `PHYSICALOFFSETX/Y`（可在测试里打印 `PrinterDc::geometry()`），确认裁掉的宽度与之相符。
 4. 用手机扫二维码和条码；看 6 pt 中文是否可辨认。
 5. 热敏机上记录 `custom_size_accepted` 和实际纸张；如果驱动不接受，记录它给出的纸张，以及内容是否仍从左上角 1:1 开始。
-6. 打 3 份，确认出纸 3 张；脱机状态下提交一次，确认返回任务号并在恢复后出纸。
+6. 打 3 份，确认出纸 3 张；用一份 2 页的文档打 2 份，确认出纸顺序是 1,2,1,2（记录驱动是否保留了 `DMCOLLATE_TRUE`，即 `collate_by_driver`）。
+7. 脱机状态下提交一次，确认返回任务号并在恢复后出纸。
+8. 把其中一台打印机改成中文名（如“测试打印机”）再打一次；再从另一台电脑以网络共享方式连接（`\\主机名\共享名`，共享名含中文）打一次，确认列表、解析、打印都正常。
 
 ## 测试怎么跑
 

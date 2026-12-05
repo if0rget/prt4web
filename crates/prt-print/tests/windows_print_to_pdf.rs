@@ -281,12 +281,72 @@ fn print_fonts(label: &str, doc: &lopdf::Document, page_id: lopdf::ObjectId) -> 
     fonts.len()
 }
 
-/// 原计划断言“输出里有字体资源”。实测 PDFium 默认把文字画成字形轮廓（路径），
-/// `Microsoft Print to PDF` 的输出里没有任何字体资源（见 docs/findings/windows-printing.md）。
-/// 这里改为断言仍有意义的部分：输出是矢量的（没有位图、文字区域由路径填充画出），不是整页位图。
+/// 在一组资源字典里按名字找 XObject（按顺序找，先找到的算）。
+fn find_xobject<'a>(
+    doc: &'a lopdf::Document,
+    resources: &[&'a lopdf::Dictionary],
+    name: &[u8],
+) -> Option<&'a lopdf::Stream> {
+    resources.iter().find_map(|res| {
+        let xobjects = res.get(b"XObject").ok()?;
+        let xobjects = doc.dereference(xobjects).ok()?.1.as_dict().ok()?;
+        let obj = xobjects.get(name).ok()?;
+        doc.dereference(obj).ok()?.1.as_stream().ok()
+    })
+}
+
+/// 统计一段内容流里的位图：内嵌图片（BI）和 Image XObject，并递归进 Form XObject（任意层）。
+/// 同时累计所有层的操作符次数到 `ops`。
+fn bitmaps_in(
+    doc: &lopdf::Document,
+    content: &[u8],
+    resources: &[&lopdf::Dictionary],
+    depth: u32,
+    ops: &mut std::collections::BTreeMap<String, usize>,
+) -> usize {
+    assert!(depth < 16, "Form XObject 嵌套过深");
+    let content = lopdf::content::Content::decode(content).expect("内容流无法解析");
+    let mut bitmaps = 0;
+    for op in &content.operations {
+        *ops.entry(op.operator.clone()).or_default() += 1;
+        match op.operator.as_str() {
+            "BI" => bitmaps += 1,
+            "Do" => {
+                let name = op.operands.first().and_then(|o| o.as_name().ok()).expect("Do 没有名字");
+                let xobj = find_xobject(doc, resources, name).expect("Do 引用的 XObject 不存在");
+                let subtype = xobj.dict.get(b"Subtype").and_then(|o| o.as_name()).unwrap_or(b"");
+                match subtype {
+                    b"Image" => bitmaps += 1,
+                    b"Form" => {
+                        let mut inner: Vec<&lopdf::Dictionary> = Vec::new();
+                        if let Some(r) = xobj
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|r| doc.dereference(r).ok())
+                            .and_then(|(_, r)| r.as_dict().ok())
+                        {
+                            inner.push(r);
+                        }
+                        inner.extend_from_slice(resources);
+                        let bytes = xobj.decompressed_content().unwrap_or_else(|_| xobj.content.clone());
+                        bitmaps += bitmaps_in(doc, &bytes, &inner, depth + 1, ops);
+                    }
+                    other => panic!("未知的 XObject 类型 {}", String::from_utf8_lossy(other)),
+                }
+            }
+            _ => {}
+        }
+    }
+    bitmaps
+}
+
+/// 原计划是 `output_keeps_text_as_text`（断言输出里有字体资源）。实测 PDFium 默认把文字画成字形轮廓（路径），
+/// `Microsoft Print to PDF` 的输出里没有任何字体资源，这一点已被接受（见 docs/findings/windows-printing.md）。
+/// 这里断言：页面和所有层级的 Form XObject 里都没有位图，有矢量填充，文字区域确实画出了内容。
 #[test]
 #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
-fn output_keeps_text_as_text() {
+fn output_is_vector_not_bitmap() {
     let _g = setup();
     let pdf = a4_template();
     let input = lopdf::Document::load_mem(&pdf).unwrap();
@@ -296,16 +356,15 @@ fn output_keeps_text_as_text() {
     let doc = lopdf::Document::load_mem(&out.bytes).unwrap();
     let page_id = doc.page_iter().next().unwrap();
     let fonts = print_fonts("输出", &doc, page_id);
-    let images = doc.get_page_images(page_id).map(|v| v.len()).unwrap_or(0);
-    let content = doc.get_and_decode_page_content(page_id).unwrap();
+    let (own, inherited) = doc.get_page_resources(page_id).unwrap();
+    let mut resources: Vec<&lopdf::Dictionary> = own.into_iter().collect();
+    resources.extend(inherited.iter().filter_map(|id| doc.get_dictionary(*id).ok()));
+    let content = doc.get_page_content(page_id);
     let mut ops = std::collections::BTreeMap::<String, usize>::new();
-    for op in &content.operations {
-        *ops.entry(op.operator.clone()).or_default() += 1;
-    }
-    println!("输出：{} 字节，图片 {images} 个，内容流操作符 {ops:?}", out.bytes.len());
+    let bitmaps = bitmaps_in(&doc, &content, &resources, 0, &mut ops);
+    println!("输出：{} 字节，位图 {bitmaps} 个，内容流操作符（含所有 Form XObject）{ops:?}", out.bytes.len());
 
-    assert_eq!(images, 0, "输出里有位图（XObject 图片）");
-    assert!(!ops.contains_key("BI"), "输出里有内嵌位图");
+    assert_eq!(bitmaps, 0, "输出里有位图");
     let fills = ["f", "f*", "F", "B", "B*"].iter().filter_map(|k| ops.get(*k)).sum::<usize>();
     let text_ops = ["Tj", "TJ", "'", "\""].iter().filter_map(|k| ops.get(*k)).sum::<usize>();
     println!("填充操作 {fills} 个，文字操作 {text_ops} 个，字体 {fonts} 个");
@@ -367,9 +426,7 @@ fn custom_size_is_not_scaled() {
         "custom_size_accepted={}；驱动给出的纸张 {:.1}x{:.1}mm；驱动处理份数={}",
         choice.custom_size_accepted, choice.paper_mm.0, choice.paper_mm.1, choice.copies_by_driver
     );
-    let ic = prt_print::windows::gdi::PrinterDc::info(PRINTER, &choice.devmode).unwrap();
-    println!("设备参数：{:?}，纸张 {:?} 像素", ic.geometry().unwrap(), ic.paper_px());
-    drop(ic);
+    println!("设备参数：{:?}", spooler::device_info(PRINTER, &choice.devmode).unwrap());
     let out = print(&pdf, &o);
     let sizes = page_sizes_mm(&out.bytes);
     println!("输出页：{sizes:?}");
@@ -410,7 +467,7 @@ fn two_copies() {
     let _g = setup();
     let o = opts(210.0, 297.0, 2);
     let choice = spooler::devmode_for(PRINTER, &o).unwrap();
-    println!("驱动处理份数={}", choice.copies_by_driver);
+    println!("驱动保留份数={}，逐份={}", choice.copies_by_driver, choice.collate_by_driver);
     let out = print(&a4_template(), &o);
     let n = page_sizes_mm(&out.bytes).len();
     println!("输出页数：{n}");
