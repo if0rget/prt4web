@@ -35,7 +35,7 @@ fi
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dest="${PRT4WEB_WIN_DIR:-/mnt/c/dev/prt4web}"
 # 目标必须是 /mnt/<盘符>/<至少一级目录>[/...]：不能是盘符根目录，也不能在 /mnt 之外（否则 cmd.exe 的工作目录是 UNC 路径）。
-if ! [[ "$dest" =~ ^/mnt/[a-zA-Z]/[^/]+(/.*)?$ ]] || [[ "$dest" == *..* ]]; then
+if ! [[ "$dest" =~ ^/mnt/[a-zA-Z]/[^/]+(/.*)?$ ]] || [[ "$dest" == *..* ]] || [[ "$dest/" == */./* ]]; then
   echo "win.sh：PRT4WEB_WIN_DIR 必须形如 /mnt/<盘符>/<目录>（不能是盘符根目录，也不含 ..），当前是：$dest" >&2
   exit 2
 fi
