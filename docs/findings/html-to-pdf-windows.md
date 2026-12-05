@@ -69,7 +69,7 @@
 | 关闭密码保存和自动填充 | `Settings4.IsPasswordAutosaveEnabled = false`、`IsGeneralAutofillEnabled = false` | 窗口不可见、表单也提交不了，**没有实际观察这两项设置的效果** |
 | 页面脚本不能给宿主发消息 | `IsWebMessageEnabled = false`、`AreHostObjectsAllowed = false`；撤掉 Tauri/wry 的全部注入脚本（见下） | 文档里 `window.chrome` 存在但 `window.chrome.webview` 是 `undefined`，`chrome.webview.postMessage(…)` 和 `window.ipc.postMessage(…)` 都抛 `TypeError`；在一次调试构建里给宿主登记过 `WebMessageReceived` 记录器，整轮测试没有收到任何消息（记录器随后删除；那一轮里 `postMessage` 已经不存在，所以这只说明没有别的途径送达，没有单独验证“`postMessage` 存在但 `IsWebMessageEnabled = false`”时消息会被丢弃） |
 | 导航固定在文档上 | Tauri `on_navigation`：只允许文档地址和加载前的检查页（`NavigationStarting` 里 `SetCancel`） | `location.href = 'file:///C:/Windows/win.ini'` 和跳到测试服务器后，PDF 里仍是原文档（`pdftotext` 是 “original”） |
-| 被取消的导航不发请求 | `AddWebResourceRequestedFilter("*", DOCUMENT)` + `WebResourceRequested`：文档类请求（顶层和子框架）只放行本文档的地址，其余直接以 403 答复，不发往网络；登记失败则渲染失败 | 加这一项之前：`location.href` 跳到测试服务器、点击 `<a href>`，导航被取消但服务器**收到了 GET**。加上之后同样的文档，服务器收不到这两个请求（整轮测试服务器只收到图片、慢图片、401 图片和上报用的图片请求）；渲染照常 |
+| 被取消的导航不发请求 | `ICoreWebView2_22::AddWebResourceRequestedFilterWithRequestSourceKinds("*", DOCUMENT, ALL)`（与 wry 相同的登记方式，运行时没有 `_22` 时渲染失败）+ `WebResourceRequested`：文档类请求只放行本文档的地址，其余以 403 答复，不发往网络。403 响应在登记时建好，建不成渲染失败；处理函数里读请求类型或地址出错时按“拦下”处理，只有 `SetResponse` 本身失败时只能记日志（这类导航同时也被导航拦截取消） | 加这一项之前：`location.href` 跳到测试服务器、点击 `<a href>`，导航被取消但服务器**收到了 GET**。加上之后同样的文档，服务器收不到这两个请求；渲染照常。**只验证了顶层导航**：子框架（静态 `<iframe src>`、脚本插入的 `<iframe>`、改写空 iframe 的 `location`）指向测试服务器时服务器也没收到请求，但它们先被 CSP `frame-src 'none'` 挡住，没有到达这个过滤器，所以过滤器的子框架路径没有被测到 |
 
 ### Tauri 注入的脚本
 
@@ -91,7 +91,7 @@ Tauri 给每个网页视图注入 `__TAURI_INTERNALS__`（含 `invoke`、调用�
 ## 剩余风险
 
 1. **代替网页读取内网和本机上的图片、样式表**：与 Linux 相同（见 `html-to-pdf-linux.md` 的“遗留风险”）。没有测试 Chromium 的“本地网络访问”限制会不会挡住内网地址：实测从 `http://prtdoc.<id>` 加载 `http://127.0.0.1:…` 的图片是成功的。
-2. **被取消的导航曾经仍把请求发出去（已用 `WebResourceRequested` 堵上）**：最初只靠 `NavigationStarting` 取消导航时，文档里 `location.href = 'http://127.0.0.1:…/hit?via=nav'` 或点击 `<a href>`，测试服务器**收到了 GET 请求**，导航随后才被取消（打印的仍是原文档）。看起来 WebView2 在 `NavigationStarting` 的处理结果回来之前就开始了请求；原因没有查清。这是一条**不受 CSP 管的通道**（导航不受 `img-src`、`connect-src` 等约束），以后收紧 `img-src` 也关不掉它。现在另外拦截所有文档类请求（顶层和子框架），只放行本文档的地址，其余以 403 答复、不发往网络；实测同样的文档服务器不再收到请求。剩下的假设是：WebView2 对每个文档请求都先触发 `WebResourceRequested`（实测成立，文档没有说明例外）。
+2. **被取消的导航曾经仍把请求发出去（已用 `WebResourceRequested` 堵上）**：最初只靠 `NavigationStarting` 取消导航时，文档里 `location.href = 'http://127.0.0.1:…/hit?via=nav'` 或点击 `<a href>`，测试服务器**收到了 GET 请求**，导航随后才被取消（打印的仍是原文档）。看起来 WebView2 在 `NavigationStarting` 的处理结果回来之前就开始了请求；原因没有查清。这是一条**不受 CSP 管的通道**（导航不受 `img-src`、`connect-src` 等约束），以后收紧 `img-src` 也关不掉它。现在另外拦截文档类请求，只放行本文档的地址，其余以 403 答复、不发往网络；实测同样的文档服务器不再收到请求（顶层导航；子框架先被 `frame-src 'none'` 挡住）。这依赖 WebView2 对每个文档请求都先触发 `WebResourceRequested`（见“没有验证的事项”）。另外，对 wry 自己处理的主机（`prtdoc.*`、`tauri.*`、`ipc.*`），wry 的处理函数随后异步调用 `SetResponse`，可能盖掉我们的 403：被取消的导航指向这些地址时，请求会到达 Tauri 在进程内的处理函数（对 `ipc.localhost` 的 GET 得到 405，对 `tauri.localhost` 得到公开的前端资源，对别的文档 id 得到 404；这是按 wry 和 Tauri 的实现推断的，没有实测），但不会发往网络，导航本身也已被取消。
 3. **注入脚本按编号撤掉依赖观察到的行为**：WebView2 文档没有承诺脚本编号是从 1 开始的整数。编号不是 1–1000 的整数、或撤掉后检查页上仍有 Tauri 接口时渲染失败（不会在仍有 Tauri 接口的窗口里加载文档），不会静默降级；升级 WebView2 Runtime 或 Tauri/wry 后需要重新确认。如果编号方式变了，后备方案是不经过 Tauri 窗口，自己创建并托管一个 `ICoreWebView2Controller`（自己的隐藏窗口、环境和 `WebResourceRequested` 文档分发），这样根本没有注入脚本，代价是不能再用 Tauri 的自定义协议和窗口管理。
 4. **WebView2 配置目录的清理**：每次渲染留下约 0.8 MB 的 `WV2Profile_<id>` 目录，渲染结束后在后台删除；只要还有别的渲染在进行，浏览器进程就占着它。连续不断有并发渲染时，目录会一直积累到空闲或下次启动（启动后首次渲染前整体清空）。
 5. **`@page { size: landscape }` 会让纸张宽高互换**（见上）。
@@ -106,6 +106,7 @@ Tauri 给每个网页视图注入 `__TAURI_INTERNALS__`（含 `invoke`、调用�
 - 开发者工具、右键菜单、快捷键、密码保存的关闭效果（窗口不可见，没有交互）。
 - `http://prtdoc.<id>` 这个主机名会不会触发 DNS 查询（请求被 `WebResourceRequested` 拦截，没有抓包确认）。
 - 导航请求在取消前发出的确切原因（已用 `WebResourceRequested` 挡住，原因本身没有查）。
+- WebView2 是否对**每个**文档请求都先触发 `WebResourceRequested`：拦截被取消导航的请求依赖这一点；实测顶层导航成立，WebView2 文档没有说明例外，子框架路径没有被测到（先被 `frame-src 'none'` 挡住）。
 - 发布版（release）构建；只测了调试版。
 - 其他 Windows 版本和 WebView2 Runtime 版本（只测了 26300 / 158.0.4370.61）。
 - 长时间、大量并发渲染下配置目录的积累程度。

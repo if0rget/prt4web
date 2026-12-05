@@ -68,17 +68,25 @@ pub fn init(builder: Builder<Wry>) -> Builder<Wry> {
     builder
         .manage(state)
         .register_uri_scheme_protocol(SCHEME, move |ctx, request| {
-            let mut response = document_response(&docs, ctx.webview_label(), &request);
-            if response.status().is_success() {
-                // 只在 Windows 上加：沙箱化的文档（及其所有子框架）里 window.print() 被浏览器忽略
-                // （没有 allow-modals），表单不能提交（没有 allow-forms），也不能弹窗。
-                response.headers_mut().append(
-                    http::header::CONTENT_SECURITY_POLICY,
-                    http::HeaderValue::from_static(DOCUMENT_SANDBOX),
-                );
-            }
-            response
+            sandboxed_document_response(&docs, ctx.webview_label(), &request)
         })
+}
+
+/// [`document_response`] 再加一条沙箱 CSP（只在 Windows 上）：沙箱化的文档（及其所有子框架）里
+/// window.print() 被浏览器忽略（没有 allow-modals），表单不能提交（没有 allow-forms），也不能弹窗。
+fn sandboxed_document_response(
+    docs: &DocumentStore,
+    webview_label: &str,
+    request: &http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    let mut response = document_response(docs, webview_label, request);
+    if response.status().is_success() {
+        response.headers_mut().append(
+            http::header::CONTENT_SECURITY_POLICY,
+            http::HeaderValue::from_static(DOCUMENT_SANDBOX),
+        );
+    }
+    response
 }
 
 pub async fn html_to_pdf(app: &AppHandle, html: &str, page: &HtmlPage) -> Result<Vec<u8>, String> {
@@ -449,46 +457,55 @@ fn harden(webview: &ICoreWebView2) -> Result<(), String> {
     Ok(())
 }
 
-/// 顶层页面和子框架只能加载 `allowed` 这一个文档：其他文档请求（包括被导航拦截取消、但
-/// WebView2 已经开始发出的那次请求）在发往网络之前直接以 403 答复。`data:` 检查页不经过网络，不受影响。
+/// 只能加载 `allowed` 这一个文档：其他文档请求（包括被导航拦截取消、但 WebView2 已经开始
+/// 发出的那次请求）在发往网络之前直接以 403 答复。`data:` 检查页不经过网络，不受影响。
+/// 过滤器用 `ICoreWebView2_22` 登记、覆盖所有请求来源（wry 也这样做，以便覆盖子框架和 Shared Worker）；
+/// 运行时不支持时渲染失败。子框架实际上先被 CSP `frame-src 'none'` 挡住，这里的子框架路径没有单独验证。
+/// 403 响应在登记时就建好（建不成渲染失败）；处理函数里任何一步出错都按“拦下”处理。
 fn block_other_documents(
     platform: &PlatformWebview,
     webview: &ICoreWebView2,
     allowed: String,
 ) -> Result<(), String> {
-    let env = platform.environment();
     let mut token = 0i64;
     // SAFETY: 主线程上对有效 COM 对象的调用；处理函数由 webview2-com 包装成 COM 对象。
     unsafe {
-        webview
-            .AddWebResourceRequestedFilter(
+        let forbidden = platform
+            .environment()
+            .CreateWebResourceResponse(
+                None::<&IStream>,
+                403,
+                &HSTRING::from("Forbidden"),
+                &HSTRING::new(),
+            )
+            .map_err(hr("CreateWebResourceResponse"))?;
+        let webview22: ICoreWebView2_22 = webview.cast().map_err(hr("ICoreWebView2_22"))?;
+        webview22
+            .AddWebResourceRequestedFilterWithRequestSourceKinds(
                 &HSTRING::from("*"),
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
             )
-            .map_err(hr("AddWebResourceRequestedFilter"))?;
+            .map_err(hr("AddWebResourceRequestedFilterWithRequestSourceKinds"))?;
         webview
             .add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
-                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
-                    args.ResourceContext(&mut context)?;
-                    if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                        return Ok(());
-                    }
-                    let mut uri = PWSTR::null();
-                    args.Request()?.Uri(&mut uri)?;
-                    if take_pwstr(uri) == allowed {
-                        return Ok(());
-                    }
-                    let response = env.CreateWebResourceResponse(
-                        None::<&IStream>,
-                        403,
-                        &HSTRING::from("Forbidden"),
-                        &HSTRING::new(),
-                    );
-                    match response {
-                        Ok(response) => log_failure("拦下文档请求", args.SetResponse(&response)),
-                        Err(e) => log_failure("拦下文档请求", Err(e)),
+                    // 只有确认是别的类型的请求、或者正是本文档时才放行；读不出来就拦下。
+                    let allow = (|| -> ::windows::core::Result<bool> {
+                        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                        args.ResourceContext(&mut context)?;
+                        if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                            return Ok(true);
+                        }
+                        let mut uri = PWSTR::null();
+                        args.Request()?.Uri(&mut uri)?;
+                        Ok(take_pwstr(uri) == allowed)
+                    })()
+                    .unwrap_or(false);
+                    if !allow {
+                        // 设置失败时只能记一笔；这类导航同时也被导航拦截取消。
+                        log_failure("拦下文档请求", args.SetResponse(&forbidden));
                     }
                     Ok(())
                 })),
@@ -765,6 +782,35 @@ mod tests {
         assert!(parse_script_id("1001").is_err());
         assert!(parse_script_id("").is_err());
         assert!(parse_script_id("{8E0F2B8B-0000}").is_err());
+    }
+
+    #[test]
+    fn document_response_adds_the_sandbox_policy() {
+        use super::super::common::DOCUMENT_CSP;
+        assert_eq!(DOCUMENT_SANDBOX, "sandbox allow-scripts allow-same-origin");
+        let docs = DocumentStore::default();
+        let id = docs.insert("<p>doc</p>");
+        let get = |uri: String| http::Request::builder().uri(uri).body(Vec::new()).unwrap();
+        let ok = sandboxed_document_response(
+            &docs,
+            &window_label(&id),
+            &get(format!("{SCHEME}://{id}/")),
+        );
+        assert_eq!(ok.status(), http::StatusCode::OK);
+        let csp: Vec<_> = ok
+            .headers()
+            .get_all(http::header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(csp, [DOCUMENT_CSP, DOCUMENT_SANDBOX]);
+        let missing =
+            sandboxed_document_response(&docs, "settings", &get(format!("{SCHEME}://{id}/")));
+        assert_eq!(missing.status(), http::StatusCode::NOT_FOUND);
+        assert!(missing
+            .headers()
+            .get(http::header::CONTENT_SECURITY_POLICY)
+            .is_none());
     }
 
     #[test]

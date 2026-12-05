@@ -215,6 +215,74 @@ mod tests {
     }
 
     #[test]
+    fn document_csp_is_pinned() {
+        assert_eq!(
+            DOCUMENT_CSP,
+            "default-src 'none'; \
+script-src http: https: data: blob: 'unsafe-inline' 'unsafe-eval'; \
+style-src http: https: data: blob: 'unsafe-inline'; \
+img-src http: https: data: blob:; \
+font-src http: https: data: blob:; \
+media-src http: https: data: blob:; \
+connect-src 'none'; \
+worker-src blob:; \
+frame-src 'none'; object-src 'none'; form-action 'none'; base-uri http: https:"
+        );
+    }
+
+    fn request(method: http::Method, url: &str) -> http::Request<Vec<u8>> {
+        http::Request::builder()
+            .method(method)
+            .uri(url)
+            .body(Vec::new())
+            .unwrap()
+    }
+
+    fn header_values(response: &http::Response<Vec<u8>>) -> Vec<(String, String)> {
+        response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn document_response_headers_are_pinned() {
+        let docs = DocumentStore::default();
+        let id = docs.insert("<p>doc</p>");
+        let label = window_label(&id);
+        let ok = document_response(
+            &docs,
+            &label,
+            &request(http::Method::GET, &document_url(&id)),
+        );
+        assert_eq!(ok.status(), http::StatusCode::OK);
+        assert_eq!(ok.body(), b"<p>doc</p>");
+        assert_eq!(
+            header_values(&ok),
+            [
+                ("cache-control", "no-store"),
+                ("content-type", "text/html; charset=utf-8"),
+                ("content-security-policy", DOCUMENT_CSP),
+                ("x-content-type-options", "nosniff"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        for (label, method) in [
+            ("settings", http::Method::GET),
+            (label.as_str(), http::Method::POST),
+        ] {
+            let missing = document_response(&docs, label, &request(method, &document_url(&id)));
+            assert_eq!(missing.status(), http::StatusCode::NOT_FOUND);
+            assert!(missing.body().is_empty());
+            assert_eq!(
+                header_values(&missing),
+                [("cache-control".to_string(), "no-store".to_string())]
+            );
+        }
+    }
+
+    #[test]
     fn insert_returns_distinct_128_bit_hex_ids() {
         let store = DocumentStore::default();
         let a = store.insert("<p>a</p>");
