@@ -12,6 +12,9 @@
 //!   返回的 [`Document`] / [`Page`] 借用着这把锁，所以不可能在锁释放后继续使用。
 //! - 锁中毒（别的线程在持锁时 panic）时恢复守卫继续用，不让之后的打印永久失败。
 //!
+//! `Library::load` 和第一次 `shared()` 内部也会取锁（调用 `FPDF_InitLibrary`），
+//! 所以必须先 `shared()` 再 `lock()`，不要在持锁时首次调用它们。
+//!
 //! 加载方式：`LoadLibraryExW` 加 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`，
 //! 依赖只在 dll 所在目录和 System32 里找，不看当前目录和 PATH。
 //! `FPDF_InitLibrary` 全进程只调一次，库加载后永不卸载。
@@ -20,7 +23,7 @@ use crate::PrintError;
 use libloading::os::windows::{
     Library as RawLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_ulong, c_void};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -33,13 +36,37 @@ pub const FPDF_PRINTING: c_int = 0x800;
 type Handle = *mut c_void;
 
 /// 全进程的 PDFium 锁守卫，同时是"已持锁"的证明。
-pub type LockGuard = MutexGuard<'static, ()>;
+///
+/// 字段私有，只能由 [`lock`] 产生；`!Send` 且 `!Sync`，所以 `&LockGuard` 也不能带到别的线程。
+///
+/// 不能在模块外构造：
+///
+/// ```compile_fail
+/// use prt_print::windows::pdfium::LockGuard;
+/// let m = std::sync::Mutex::new(());
+/// let _g = LockGuard { _guard: m.lock().unwrap(), _not_send: std::marker::PhantomData };
+/// ```
+///
+/// 引用不能跨线程共享：
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>(_: T) {}
+/// let g = prt_print::windows::pdfium::lock();
+/// assert_send(&g);
+/// ```
+pub struct LockGuard {
+    _guard: MutexGuard<'static, ()>,
+    _not_send: PhantomData<*const ()>,
+}
 
 static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
 
 /// 取全进程的 PDFium 锁（不可重入；中毒时恢复守卫）。
 pub fn lock() -> LockGuard {
-    PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    LockGuard {
+        _guard: PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        _not_send: PhantomData,
+    }
 }
 
 struct Fns {
@@ -52,7 +79,7 @@ struct Fns {
     render_page: unsafe extern "C" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
     close_page: unsafe extern "C" fn(Handle),
     close_document: unsafe extern "C" fn(Handle),
-    get_last_error: unsafe extern "C" fn() -> u64,
+    get_last_error: unsafe extern "C" fn() -> c_ulong,
 }
 
 pub struct Library {
@@ -65,8 +92,6 @@ pub struct Library {
 unsafe impl Send for Library {}
 unsafe impl Sync for Library {}
 
-static INIT: OnceLock<()> = OnceLock::new();
-
 fn spooler(msg: String) -> PrintError {
     PrintError::Spooler(msg)
 }
@@ -74,7 +99,12 @@ fn spooler(msg: String) -> PrintError {
 impl Library {
     /// 只加载 `dir/pdfium.dll`（绝对路径）；dll 缺失、损坏或版本不对都返回中文错误。
     pub fn load(dir: &Path) -> Result<Library, PrintError> {
-        let dir: PathBuf = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !dir.is_absolute() {
+            return Err(spooler(format!(
+                "pdfium.dll 所在目录必须是绝对路径，收到：{}",
+                dir.display()
+            )));
+        }
         let path = dir.join("pdfium.dll");
         let shown = dir.display();
         if !path.is_file() {
@@ -90,11 +120,10 @@ impl Library {
             )
         }
         .map_err(|e| spooler(format!("无法加载 pdfium.dll（目录：{shown}）：{e}。文件可能已损坏")))?;
-        let raw = ManuallyDrop::new(raw);
 
         macro_rules! sym {
             ($name:literal) => {{
-                // SAFETY: 签名按 fpdfview.h 手写；符号缺失时返回错误。
+                // SAFETY: 签名按 fpdfview.h 手写；符号缺失时返回错误（raw 随之 drop，卸载该模块）。
                 let s = unsafe { raw.get(concat!($name, "\0").as_bytes()) }.map_err(|_| {
                     spooler(format!(
                         "pdfium.dll 缺少函数 {}（目录：{shown}）：版本不对，请重新运行 pnpm fetch:pdfium 或重新安装",
@@ -118,13 +147,13 @@ impl Library {
             close_document: sym!("FPDF_CloseDocument"),
             get_last_error: sym!("FPDF_GetLastError"),
         };
-        let init = f.init_library;
-        INIT.get_or_init(|| {
+        {
             let _g = lock();
-            // SAFETY: 持锁，全进程只调一次。
-            unsafe { init() }
-        });
-        Ok(Library { _lib: raw, f })
+            // SAFETY: 持锁；FPDF_InitLibrary 对同一模块重复调用是幂等的，
+            // 对另一个路径加载的模块副本则必须各自初始化一次。
+            unsafe { (f.init_library)() }
+        }
+        Ok(Library { _lib: ManuallyDrop::new(raw), f })
     }
 
     /// 无锁：从内存打开文档。`_guard` 是已持有 [`lock`] 的证明；`pdf` 必须活得比文档久。
@@ -318,6 +347,14 @@ mod tests {
         match lib().page_sizes_pt(b"not a pdf") {
             Err(PrintError::Io(m)) => assert!(m.contains("PDF"), "{m}"),
             other => panic!("期望 Io 错误，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relative_dir_is_rejected() {
+        match Library::load(Path::new("vendor/pdfium/win-x64")) {
+            Err(PrintError::Spooler(m)) => assert!(m.contains("绝对路径"), "{m}"),
+            other => panic!("期望 Spooler 错误，得到 {:?}", other.err()),
         }
     }
 
