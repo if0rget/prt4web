@@ -167,6 +167,7 @@ async fn render(
     std::fs::read(&output).map_err(|e| format!("读取生成的 PDF 失败：{e}"))
 }
 
+/// 关闭渲染窗口；先结束它的网页进程，避免卡死的脚本（例如死循环）残留。
 fn close_render_window(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
         return;

@@ -144,6 +144,8 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 文档响应的内容安全策略：允许脚本和通过 http/https 加载图片、字体、样式；
 /// 不允许 `file:` 等本地资源（CSP 的 `http:`/`https:` 不匹配它们）、子框架和插件。
+/// 注意 Windows 上 Tauri 自己的协议也是 http 地址（`http://tauri.localhost/`、`http://ipc.localhost/`），
+/// 会被 `http:` 匹配到；Linux 上它们是 `tauri:`、`ipc:`，不匹配。
 /// 脚本不能自己发请求（`connect-src 'none'` 挡住 fetch、XHR、WebSocket、EventSource、
 /// sendBeacon 和 `<a ping>`），也不能提交表单；页面跳转由渲染窗口的导航拦截固定在文档本身。
 pub const DOCUMENT_CSP: &str = "default-src 'none'; \
@@ -189,7 +191,6 @@ pub fn blank_url() -> tauri::Url {
     "about:blank".parse().expect("about:blank 是合法地址")
 }
 
-/// 关闭渲染窗口；先结束它的网页进程，避免卡死的脚本（例如死循环）残留。
 #[cfg(test)]
 mod tests {
     use super::*;

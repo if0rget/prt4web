@@ -6,20 +6,24 @@ use super::common::{
 };
 use crate::paths::Dirs;
 use ::windows::core::{Interface, BOOL, HSTRING, PWSTR};
+use ::windows::Win32::System::Com::IStream;
 use prt_core::HtmlPage;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, PlatformWebview};
-use tauri::{AppHandle, Builder, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
+use tauri::{
+    http, AppHandle, Builder, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry,
+};
 use tokio::sync::{mpsc, oneshot};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    BasicAuthenticationRequestedEventHandler, DownloadStartingEventHandler,
-    ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    PermissionRequestedEventHandler, PrintToPdfCompletedHandler, ScriptDialogOpeningEventHandler,
+    BasicAuthenticationRequestedEventHandler, ClientCertificateRequestedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, PermissionRequestedEventHandler, PrintToPdfCompletedHandler,
+    ScriptDialogOpeningEventHandler, WebResourceRequestedEventHandler,
 };
 
 /// 某个文档在网页视图里的地址。WebView2 不支持自定义协议名，wry 把 `prtdoc://<id>/`
@@ -64,7 +68,16 @@ pub fn init(builder: Builder<Wry>) -> Builder<Wry> {
     builder
         .manage(state)
         .register_uri_scheme_protocol(SCHEME, move |ctx, request| {
-            document_response(&docs, ctx.webview_label(), &request)
+            let mut response = document_response(&docs, ctx.webview_label(), &request);
+            if response.status().is_success() {
+                // 只在 Windows 上加：沙箱化的文档（及其所有子框架）里 window.print() 被浏览器忽略
+                // （没有 allow-modals），表单不能提交（没有 allow-forms），也不能弹窗。
+                response.headers_mut().append(
+                    http::header::CONTENT_SECURITY_POLICY,
+                    http::HeaderValue::from_static(DOCUMENT_SANDBOX),
+                );
+            }
+            response
         })
 }
 
@@ -81,6 +94,11 @@ pub async fn html_to_pdf(app: &AppHandle, html: &str, page: &HtmlPage) -> Result
         )),
     }
 }
+
+/// 文档响应额外带的 CSP（与 `DOCUMENT_CSP` 同时生效）。`allow-same-origin` 让文档保留自己的源
+/// （localStorage 等照常可用），`allow-scripts` 让脚本运行；没有列出的能力（对话框和打印、表单、
+/// 弹窗、跳转顶层页面、下载等）都被禁止，并且子框架继承这些限制。
+const DOCUMENT_SANDBOX: &str = "sandbox allow-scripts allow-same-origin";
 
 /// 渲染窗口里导航的进展（由 WebView2 的事件送出，在异步一侧判断）。
 enum NavEvent {
@@ -102,13 +120,18 @@ async fn render(
     let id = docs.insert(html);
     let label = window_label(&id);
     let temp_dir = std::env::temp_dir().join(format!("prt4web-render-{id}"));
-    let profile = id_bytes(&id)?;
+    // 窗口建好后才记下配置名：只有用过的配置才需要删除。
+    let created_profile = Arc::new(OnceLock::<[u8; 16]>::new());
     let close_app = app.clone();
     let close_label = label.clone();
+    let close_profile = created_profile.clone();
     let _cleanup = RenderCleanup::new(docs.clone(), id.clone(), temp_dir.clone(), move || {
         close_render_window(&close_app, &close_label);
-        remove_profile_later(close_app, profile);
+        if let Some(profile) = close_profile.get() {
+            remove_profile_later(close_app, *profile);
+        }
     });
+    let profile = id_bytes(&id)?;
 
     std::fs::create_dir(&temp_dir).map_err(|e| format!("创建渲染临时目录失败：{e}"))?;
     let output = temp_dir.join("out.pdf");
@@ -132,21 +155,28 @@ async fn render(
         .on_download(|_, _| false)
         .build()
         .map_err(|e| format!("创建渲染窗口失败：{e}"))?;
+    let _ = created_profile.set(profile);
 
     // 1. 加固，登记导航事件；再登记一段空脚本，借它的编号知道窗口里已有哪些注入脚本。
     let (nav_tx, mut nav_rx) = mpsc::unbounded_channel::<NavEvent>();
-    let last_script = on_webview(&window, move |_, webview2, reply| {
+    let allowed_document = doc_url.clone();
+    let last_script = on_webview(&window, move |webview, webview2, reply| {
         harden(webview2)?;
+        block_other_documents(webview, webview2, allowed_document)?;
         watch_navigation(webview2, nav_tx)?;
         add_marker_script(webview2, reply)
     })
     .await?;
 
     // 2. 撤掉 Tauri 和 wry 注入的全部脚本（`__TAURI_INTERNALS__`、`window.ipc` 等），
-    //    在检查页上确认确实没有了，才加载文档。
+    //    换上我们自己的 `window.print`，在检查页上确认这两点都已生效，才加载文档。
     let last_script = parse_script_id(&last_script)?;
     on_webview(&window, move |_, webview2, reply| {
         remove_scripts(webview2, last_script)?;
+        add_script(webview2, DISABLE_PRINT_SCRIPT, reply)
+    })
+    .await?;
+    on_webview(&window, move |_, webview2, reply| {
         navigate(webview2, CHECK_PAGE_URL)?;
         send_once(&reply, Ok(()));
         Ok(())
@@ -159,7 +189,7 @@ async fn render(
     .await?;
     if globals != INJECTED_GLOBALS_ABSENT {
         return Err(format!(
-            "渲染窗口加固失败：撤掉注入脚本后页面里仍有 Tauri 接口（{globals}）"
+            "渲染窗口加固失败：检查页上仍有 Tauri 接口或原生的 window.print（{globals}）"
         ));
     }
 
@@ -246,6 +276,7 @@ fn id_bytes(id: &str) -> Result<[u8; 16], String> {
 }
 
 fn core_webview(webview: &PlatformWebview) -> Result<ICoreWebView2, String> {
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe { webview.controller().CoreWebView2() }.map_err(|e| format!("拿不到 ICoreWebView2：{e}"))
 }
 
@@ -288,10 +319,18 @@ fn hr(what: &str) -> impl Fn(::windows::core::Error) -> String + '_ {
     move |e| format!("渲染窗口加固失败：{what}：{e}")
 }
 
-/// 不让文档弹出任何界面、申请任何权限、下载、打开外部程序或给宿主发消息。
+/// 事件处理函数里拒绝/取消失败时记一笔（事件处理函数本身没有别的办法报告）。
+fn log_failure(what: &str, result: ::windows::core::Result<()>) {
+    if let Err(e) = result {
+        eprintln!("渲染窗口：{what} 失败：{e}");
+    }
+}
+
+/// 不让文档弹出任何界面、申请任何权限、下载、打开外部程序、出声或给宿主发消息。
 /// 任何一项设置不成功都返回错误，调用方不应继续加载文档。
 fn harden(webview: &ICoreWebView2) -> Result<(), String> {
     let mut token = 0i64;
+    // SAFETY: 所有调用都在主线程上，作用于有效的 COM 对象；事件处理函数由 webview2-com 包装成 COM 对象。
     unsafe {
         let settings = webview.Settings().map_err(hr("Settings"))?;
         // alert / confirm / prompt / beforeunload：不显示默认对话框，改为触发 ScriptDialogOpening；
@@ -341,7 +380,10 @@ fn harden(webview: &ICoreWebView2) -> Result<(), String> {
             .add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
-                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                        log_failure(
+                            "拒绝权限请求",
+                            args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY),
+                        );
                     }
                     Ok(())
                 })),
@@ -353,21 +395,37 @@ fn harden(webview: &ICoreWebView2) -> Result<(), String> {
             .add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
-                        args.SetCancel(true)?;
-                        args.SetHandled(true)?;
+                        log_failure("取消下载", args.SetCancel(true));
+                        log_failure("取消下载", args.SetHandled(true));
                     }
                     Ok(())
                 })),
                 &mut token,
             )
             .map_err(hr("DownloadStarting"))?;
+        // 网站要求客户端证书：取消，不弹选择框，也不用系统里的证书。
+        let webview5: ICoreWebView2_5 = webview.cast().map_err(hr("ICoreWebView2_5"))?;
+        webview5
+            .add_ClientCertificateRequested(
+                &ClientCertificateRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        log_failure("取消客户端证书请求", args.SetCancel(true));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(hr("ClientCertificateRequested"))?;
+        // 静音：文档里的音视频不出声。
+        let webview8: ICoreWebView2_8 = webview.cast().map_err(hr("ICoreWebView2_8"))?;
+        webview8.SetIsMuted(true).map_err(hr("IsMuted"))?;
         // HTTP 认证（子资源返回 401）：直接取消，不弹登录框。
         let webview10: ICoreWebView2_10 = webview.cast().map_err(hr("ICoreWebView2_10"))?;
         webview10
             .add_BasicAuthenticationRequested(
                 &BasicAuthenticationRequestedEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
-                        args.SetCancel(true)?;
+                        log_failure("取消 HTTP 认证", args.SetCancel(true));
                     }
                     Ok(())
                 })),
@@ -380,13 +438,63 @@ fn harden(webview: &ICoreWebView2) -> Result<(), String> {
             .add_LaunchingExternalUriScheme(
                 &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
-                        args.SetCancel(true)?;
+                        log_failure("取消外部协议", args.SetCancel(true));
                     }
                     Ok(())
                 })),
                 &mut token,
             )
             .map_err(hr("LaunchingExternalUriScheme"))?;
+    }
+    Ok(())
+}
+
+/// 顶层页面和子框架只能加载 `allowed` 这一个文档：其他文档请求（包括被导航拦截取消、但
+/// WebView2 已经开始发出的那次请求）在发往网络之前直接以 403 答复。`data:` 检查页不经过网络，不受影响。
+fn block_other_documents(
+    platform: &PlatformWebview,
+    webview: &ICoreWebView2,
+    allowed: String,
+) -> Result<(), String> {
+    let env = platform.environment();
+    let mut token = 0i64;
+    // SAFETY: 主线程上对有效 COM 对象的调用；处理函数由 webview2-com 包装成 COM 对象。
+    unsafe {
+        webview
+            .AddWebResourceRequestedFilter(
+                &HSTRING::from("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+            )
+            .map_err(hr("AddWebResourceRequestedFilter"))?;
+        webview
+            .add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                    args.ResourceContext(&mut context)?;
+                    if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                        return Ok(());
+                    }
+                    let mut uri = PWSTR::null();
+                    args.Request()?.Uri(&mut uri)?;
+                    if take_pwstr(uri) == allowed {
+                        return Ok(());
+                    }
+                    let response = env.CreateWebResourceResponse(
+                        None::<&IStream>,
+                        403,
+                        &HSTRING::from("Forbidden"),
+                        &HSTRING::new(),
+                    );
+                    match response {
+                        Ok(response) => log_failure("拦下文档请求", args.SetResponse(&response)),
+                        Err(e) => log_failure("拦下文档请求", Err(e)),
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(hr("WebResourceRequested"))?;
     }
     Ok(())
 }
@@ -398,6 +506,7 @@ fn watch_navigation(
 ) -> Result<(), String> {
     let mut token = 0i64;
     let started = events.clone();
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe {
         webview
             .add_NavigationStarting(
@@ -449,16 +558,50 @@ fn watch_navigation(
 const CHECK_PAGE_URL: &str =
     "data:text/html;charset=utf-8;base64,PCFkb2N0eXBlIGh0bWw+PHRpdGxlPmNoZWNrPC90aXRsZT4=";
 
-/// 检查页面里有没有 Tauri / wry 注入的全局对象。
+/// 检查页面里有没有 Tauri / wry 注入的全局对象，以及 `window.print` 是不是我们换上的空函数。
 const INJECTED_GLOBALS_CHECK: &str =
     "[typeof window.__TAURI_INTERNALS__, typeof window.__TAURI__, \
-typeof window.ipc, typeof window.isTauri].join(' ')";
-/// 全部撤掉时 [`INJECTED_GLOBALS_CHECK`] 的结果（`ExecuteScript` 返回 JSON）。
-const INJECTED_GLOBALS_ABSENT: &str = "\"undefined undefined undefined undefined\"";
+typeof window.ipc, typeof window.isTauri, String(window.print)].join(' ')";
+/// 全部撤掉、`print` 已换掉时 [`INJECTED_GLOBALS_CHECK`] 的结果（`ExecuteScript` 返回 JSON）。
+const INJECTED_GLOBALS_ABSENT: &str =
+    "\"undefined undefined undefined undefined function print() { /* prt4web */ }\"";
+
+/// 每个文档（含子框架的文档）创建时执行：把 `window.print` 换成不可改写、不可删除的空函数，
+/// 页面脚本调用它时不会弹出 Chromium 的打印界面（PDF 由宿主用 PrintToPdf 生成）。
+/// 子框架另有沙箱兜底（见 [`DOCUMENT_SANDBOX`]）。
+const DISABLE_PRINT_SCRIPT: &str = "Object.defineProperty(window, 'print', { \
+value: function print() { /* prt4web */ }, writable: false, configurable: false });";
+
+/// 撤掉注入脚本时最多处理的编号；超过说明编号方式和观察到的不同，直接失败，不在主线程上长时间循环。
+const MAX_SCRIPT_ID: u32 = 1000;
 
 /// 登记一段空脚本，把它的编号送回。WebView2 给同一网页视图里登记的脚本按顺序编号（实测 "1"、"2"……），
 /// 这段脚本之前的编号都是 Tauri 和 wry 创建窗口时注入的。
 fn add_marker_script(webview: &ICoreWebView2, reply: Reply<String>) -> Result<(), String> {
+    add_script_with_id(webview, "void 0", reply)
+}
+
+/// 登记一段文档创建脚本，登记完成后送回 `Ok(())`。
+fn add_script(webview: &ICoreWebView2, js: &str, reply: Reply<()>) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel::<Result<String, String>>();
+    let id_reply: Reply<String> = Arc::new(Mutex::new(Some(tx)));
+    add_script_with_id(webview, js, id_reply)?;
+    tauri::async_runtime::spawn(async move {
+        let result = match rx.await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err("渲染窗口加固失败：登记脚本没有完成".to_string()),
+        };
+        send_once(&reply, result);
+    });
+    Ok(())
+}
+
+/// 登记一段文档创建脚本，把 WebView2 给它的编号送回。
+fn add_script_with_id(
+    webview: &ICoreWebView2,
+    js: &str,
+    reply: Reply<String>,
+) -> Result<(), String> {
     let handler =
         AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, id| {
             send_once(
@@ -469,7 +612,8 @@ fn add_marker_script(webview: &ICoreWebView2, reply: Reply<String>) -> Result<()
             );
             Ok(())
         }));
-    unsafe { webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from("void 0"), &handler) }
+    // SAFETY: webview 和 handler 都是有效的 COM 对象，调用在主线程上。
+    unsafe { webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &handler) }
         .map_err(hr("AddScriptToExecuteOnDocumentCreated"))
 }
 
@@ -477,13 +621,14 @@ fn add_marker_script(webview: &ICoreWebView2, reply: Reply<String>) -> Result<()
 fn parse_script_id(id: &str) -> Result<u32, String> {
     id.parse::<u32>()
         .ok()
-        .filter(|n| *n > 0)
+        .filter(|n| (1..=MAX_SCRIPT_ID).contains(n))
         .ok_or_else(|| format!("渲染窗口加固失败：无法识别的脚本编号 {id:?}"))
 }
 
 /// 撤掉编号 1..=`last` 的全部文档创建脚本。
 fn remove_scripts(webview: &ICoreWebView2, last: u32) -> Result<(), String> {
     for n in 1..=last {
+        // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
         unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(n.to_string())) }
             .map_err(hr("RemoveScriptToExecuteOnDocumentCreated"))?;
     }
@@ -491,6 +636,7 @@ fn remove_scripts(webview: &ICoreWebView2, last: u32) -> Result<(), String> {
 }
 
 fn navigate(webview: &ICoreWebView2, url: &str) -> Result<(), String> {
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe { webview.Navigate(&HSTRING::from(url)) }.map_err(|e| format!("导航到 {url} 失败：{e}"))
 }
 
@@ -505,6 +651,7 @@ fn execute_script(webview: &ICoreWebView2, js: &str, reply: Reply<String>) -> Re
         );
         Ok(())
     }));
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe { webview.ExecuteScript(&HSTRING::from(js), &handler) }
         .map_err(|e| format!("执行检查脚本失败：{e}"))
 }
@@ -531,6 +678,7 @@ fn print_to_pdf(
         Ok(())
     }));
     let path = HSTRING::from(output.as_os_str());
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe { webview7.PrintToPdf(&path, &settings, &handler) }
         .map_err(|e| format!("开始打印失败：{e}"))
 }
@@ -547,6 +695,7 @@ fn print_settings(
 ) -> Result<ICoreWebView2PrintSettings, String> {
     let err =
         |what: &'static str| move |e: ::windows::core::Error| format!("打印设置 {what} 失败：{e}");
+    // SAFETY: 主线程上对有效 COM 对象的调用，参数都是有效的 HSTRING / COM 对象。
     unsafe {
         let env6: ICoreWebView2Environment6 = webview
             .environment()
@@ -612,6 +761,8 @@ mod tests {
     fn script_ids_must_be_positive_integers() {
         assert_eq!(parse_script_id("12"), Ok(12));
         assert!(parse_script_id("0").is_err());
+        assert_eq!(parse_script_id("1000"), Ok(1000));
+        assert!(parse_script_id("1001").is_err());
         assert!(parse_script_id("").is_err());
         assert!(parse_script_id("{8E0F2B8B-0000}").is_err());
     }
