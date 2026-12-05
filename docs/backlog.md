@@ -98,6 +98,7 @@
 
 - [ ] [https.md](./https.md) 没有提 Chrome 的本地网络访问权限提示
 - [ ] 支持 PFX 证书（目前只支持 PEM）
+- [ ] NSIS 卸载程序会留下 `HKCU\Software\prt4web\prt4web`（值为安装目录）及其上级键，这是 Tauri 模板的行为；考虑自定义卸载模板清理
 
 ## 低
 

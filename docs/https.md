@@ -50,7 +50,7 @@ C:\Users\<用户名>\AppData\Roaming NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
                                <主机名>\<用户名>:(I)(OI)(CI)(F)
 ```
 
-也就是只有当前用户、SYSTEM 和管理员组有完全控制权（`(I)` 表示继承，`(OI)(CI)` 表示子文件和子目录继续继承），其他普通用户读不到。`%LOCALAPPDATA%\Temp` 的 ACL 相同。注意：
+也就是只有当前用户、SYSTEM 和管理员组有完全控制权（`(I)` 表示继承，`(OI)(CI)` 表示子文件和子目录继续继承），其他普通用户读不到。注意：
 
 - 设置了环境变量 `PRT4WEB_HOME` 时，配置目录改为 `<PRT4WEB_HOME>\config`，ACL 取决于那个位置，不一定同样严格。
 - 管理员和 SYSTEM 能读到私钥，这与 Windows 上其他应用的用户级数据一致；不要把证书目录放在所有用户可读的位置（例如 `C:\Users\Public`）。

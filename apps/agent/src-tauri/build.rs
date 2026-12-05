@@ -14,7 +14,11 @@ fn copy_pdfium() {
         println!("cargo:warning=找不到 vendor/pdfium/win-x64/pdfium.dll，Windows 上将无法打印：先运行 pnpm fetch:pdfium");
         // tauri-build 会因为资源文件不存在而让构建失败；这里只对本次编译去掉资源清单，
         // 让 cargo build / cargo test / tauri dev 只警告。打包时 beforeBundleCommand 仍会拦下。
-        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"resources":null}}"#);
+        // TAURI_CONFIG 可能已带有 Tauri CLI 传来的 --config 覆盖（JSON 合并补丁），在其上叠加而不是覆盖。
+        match without_resources(std::env::var("TAURI_CONFIG").ok().as_deref()) {
+            Ok(patch) => std::env::set_var("TAURI_CONFIG", patch),
+            Err(e) => println!("cargo:warning=TAURI_CONFIG 不是合法的 JSON 对象（{e}），保持原样；构建可能因缺少 pdfium.dll 而失败"),
+        }
         return;
     }
     // OUT_DIR = target/<profile>/build/<包>-<哈希>/out；可执行文件在 target/<profile>/，测试在其下的 deps/。
@@ -30,6 +34,19 @@ fn copy_pdfium() {
             }
         }
     }
+}
+
+/// 在已有的 TAURI_CONFIG（JSON 合并补丁，可能没有设置）上加上 `bundle.resources = null`。
+fn without_resources(existing: Option<&str>) -> Result<String, String> {
+    use serde_json::{json, Value};
+    let mut config = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        None => json!({}),
+        Some(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string())?,
+    };
+    let root = config.as_object_mut().ok_or("不是对象")?;
+    let bundle = root.entry("bundle").or_insert_with(|| json!({}));
+    bundle.as_object_mut().ok_or("bundle 不是对象")?.insert("resources".into(), Value::Null);
+    Ok(config.to_string())
 }
 
 fn main() {

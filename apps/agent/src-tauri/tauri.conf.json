@@ -18,6 +18,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "prt4web",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
