@@ -6,7 +6,7 @@ use crate::{PrintError, PrintOptions, Printer};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DMCOLLATE_TRUE, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_USER, DM_COLLATE,
+    DEVMODEW, DMCOLLATE_FALSE, DMCOLLATE_TRUE, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_USER, DM_COLLATE,
     DM_COPIES, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE,
     DM_PAPERWIDTH,
 };
@@ -167,7 +167,8 @@ impl Drop for PrinterHandle {
 /// 驱动校正后的打印设置。
 #[derive(Debug, Clone)]
 pub struct PaperChoice {
-    /// 完整的 DEVMODEW（含驱动私有部分），直接用于创建 DC。
+    /// 完整的 DEVMODEW（含驱动私有部分），用于创建 DC。注意：打印时如果要由我们自己重复份数，
+    /// `print_job` 会再把它的份数改成 1 并交驱动重新校正，实际用的不一定是这份原样。
     pub devmode: Vec<u8>,
     /// 驱动接受了请求的纸张大小（校正后与请求相差不超过 0.5mm）。不接受时沿用驱动给出的纸张，不报错。
     pub custom_size_accepted: bool,
@@ -176,7 +177,7 @@ pub struct PaperChoice {
     /// 驱动保留了请求的份数（校正后 `dmCopies` 等于请求）。
     pub copies_by_driver: bool,
     /// 驱动保留了逐份打印（`DM_COLLATE` 且 `DMCOLLATE_TRUE`）；只在份数大于 1 时有意义。
-    /// 多页多份时驱动不保留它，调用者要自己重复整份文档（并用 [`set_single_copy`] 让驱动只出一份）。
+    /// 多页多份时驱动不保留它，调用者要自己重复整份文档（并用 `single_copy_devmode` 让驱动只出一份）。
     pub collate_by_driver: bool,
 }
 
@@ -195,16 +196,51 @@ pub fn device_info(printer: &str, devmode: &[u8]) -> Result<DeviceInfo, PrintErr
     Ok(DeviceInfo { geometry: ic.geometry()?, paper_px: ic.paper_px() })
 }
 
-/// 把 DEVMODE 里的份数改成 1（由我们自己重复画时用）。
-pub(crate) fn set_single_copy(devmode: &mut [u8]) -> Result<(), PrintError> {
-    let mut buf = gdi::aligned(devmode)?;
-    // SAFETY: buf 是对齐的、至少 sizeof(DEVMODEW) 字节的副本。
+/// 由我们自己重复整份文档时用：把份数改成 1、逐份改成 `DMCOLLATE_FALSE`，再交驱动重新校正一次，
+/// 并确认校正后的份数确实是 1。驱动不肯时让任务失败，绝不冒险打出“份数 × 份数”。
+pub(crate) fn single_copy_devmode(printer: &str, devmode: &[u8]) -> Result<Vec<u8>, PrintError> {
+    let name = wide(printer);
+    let handle = PrinterHandle::open(&name, printer)?;
+    // SAFETY: 只查询 DEVMODE 所需的字节数。
+    let size = unsafe { DocumentPropertiesW(None, handle.0, PCWSTR(name.as_ptr()), None, None, 0) };
+    let size = usize::try_from(size).unwrap_or(0).max(devmode.len());
+    let mut input = gdi::aligned(devmode)?;
+    input.resize(size.div_ceil(8), 0);
+    let mut output = vec![0u64; size.div_ceil(8)];
+    let pin = input.as_mut_ptr().cast::<DEVMODEW>();
+    let pout = output.as_mut_ptr().cast::<DEVMODEW>();
+    // SAFETY: input 是对齐的、完整的 DEVMODEW 副本。
     unsafe {
-        let dm = &mut *buf.as_mut_ptr().cast::<DEVMODEW>();
+        let dm = &mut *pin;
+        dm.dmFields |= DM_COPIES | DM_COLLATE;
         dm.Anonymous1.Anonymous1.dmCopies = 1;
-        std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), devmode.as_mut_ptr(), devmode.len());
+        dm.dmCollate = DMCOLLATE_FALSE;
     }
-    Ok(())
+    // SAFETY: 两个缓冲区都至少 size 字节且对齐；不弹界面。
+    let r = unsafe {
+        DocumentPropertiesW(
+            None,
+            handle.0,
+            PCWSTR(name.as_ptr()),
+            Some(pout),
+            Some(pin),
+            (DM_IN_BUFFER | DM_OUT_BUFFER).0,
+        )
+    };
+    if r != IDOK {
+        return Err(PrintError::Spooler(format!("打印机“{printer}”不接受单份打印的设置")));
+    }
+    // SAFETY: 驱动刚写入了校正后的完整 DEVMODEW。
+    let copies = unsafe { (*pout).Anonymous1.Anonymous1.dmCopies };
+    if copies != 1 {
+        return Err(PrintError::Spooler(format!(
+            "打印机“{printer}”不接受把份数设为 1（驱动改成了 {copies}），为避免多打，已取消打印"
+        )));
+    }
+    let mut out = vec![0u8; size];
+    // SAFETY: output 至少 size 字节。
+    unsafe { std::ptr::copy_nonoverlapping(output.as_ptr().cast::<u8>(), out.as_mut_ptr(), size) };
+    Ok(out)
 }
 
 /// 份数的有效范围，与 CUPS 后端一致。

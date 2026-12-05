@@ -474,6 +474,36 @@ fn two_copies() {
     assert_eq!(n, 2);
 }
 
+/// 多页多份的真实路径（不用任何钩子）：`Microsoft Print to PDF` 保留 dmCopies 但不保留逐份，
+/// 所以由我们把份数改成 1、重新校正，再把整份文档画两遍。必须正好 4 页，顺序 a,b,a,b。
+#[test]
+#[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
+fn multi_page_copies_are_collated_by_us() {
+    let _g = setup();
+    let page = |y: u32| {
+        template(&format!(
+            r##"{{"version":1,"page":{{"width":210,"height":297}},"items":[
+                {{"type":"rect","x":20,"y":{y},"width":20,"height":20,"strokeWidth":0,"fill":"#000000"}}
+            ]}}"##
+        ))
+    };
+    let pdf = merge(&[page(20), page(70)]);
+    let o = opts(210.0, 297.0, 2);
+    let choice = spooler::devmode_for(PRINTER, &o).unwrap();
+    println!("驱动保留份数={}，逐份={}", choice.copies_by_driver, choice.collate_by_driver);
+    assert!(
+        choice.copies_by_driver && !choice.collate_by_driver,
+        "本测试假定这台打印机保留份数但不保留逐份（这样才会走“我们自己重复”）"
+    );
+    let out = print(&pdf, &o);
+    let sizes = page_sizes_mm(&out.bytes);
+    println!("输出页：{sizes:?}");
+    assert_eq!(sizes.len(), 4, "两页两份应正好 4 页（不是 2 页，也不是 8 页）");
+    for (i, y) in [20.0, 70.0, 20.0, 70.0].into_iter().enumerate() {
+        assert_bbox(black_bbox_mm(&out.bytes, i), (20.0, y, 20.0, 20.0));
+    }
+}
+
 #[test]
 #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
 fn unknown_printer_is_rejected_before_any_gdi_call() {

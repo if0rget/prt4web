@@ -3,7 +3,8 @@
 //! 流程（顺序是约定的一部分）：
 //! 1. 解析打印机名（未知打印机在这里就失败，之后不碰任何 GDI）。
 //! 2. 加载 PDFium，读出页数和每页尺寸（PDF 不可用时不产生打印任务）。
-//! 3. 按打印选项准备 DEVMODE（自定义纸张、方向、份数），交驱动校正。
+//! 3. 按打印选项准备 DEVMODE（自定义纸张、方向、份数），交驱动校正。如果份数要由我们自己重复
+//!    （见下文“份数”），再把 DEVMODE 的份数改成 1、逐份关掉，交驱动重新校正并确认份数确实是 1。
 //! 4. 创建 DC，`StartDocW`，逐页 `StartPage` → `FPDF_RenderPage` → `EndPage`，最后 `EndDoc`。
 //!    任何一步失败都 `AbortDoc`（见 `gdi::Document`），队列里不留半份文档。
 //!
@@ -107,7 +108,7 @@ fn print_job(
     let mut devmode = choice.devmode;
     let repeats = if repeat_ourselves(copies, sizes.len(), choice.copies_by_driver, choice.collate_by_driver) {
         // 驱动只出一份，由我们重复。
-        spooler::set_single_copy(&mut devmode)?;
+        devmode = spooler::single_copy_devmode(&printer, &devmode)?;
         copies
     } else {
         1
@@ -324,8 +325,9 @@ mod tests {
         panic!("30 秒内没有得到输出文件 {}", path.display());
     }
 
-    /// 由我们重复份数的分支（`Microsoft Print to PDF` 接受 dmCopies，正常走不到）：
-    /// 强制把两页文档画两遍，输出 4 页，顺序 1,2,1,2。
+    /// 用钩子强制重复遍数（份数为 1，不经过 DEVMODE 的份数改写）：把两页文档画两遍，输出 4 页，顺序 1,2,1,2。
+    /// 不经钩子的真实路径（`Microsoft Print to PDF` 上多页多份就会走到）见集成测试
+    /// `multi_page_copies_are_collated_by_us`。
     #[test]
     #[ignore = "需要 Windows 的 Microsoft Print to PDF 和 vendor/pdfium"]
     fn repeated_copies_are_collated() {
